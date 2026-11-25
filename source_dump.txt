@@ -1,0 +1,5053 @@
+PROJECT: PapugiGame
+TOTAL FILES: 78
+
+================================================================================
+FILE: DefaultGameplayTags.ini
+PATH: Config/DefaultGameplayTags.ini
+================================================================================
+;METADATA=(Diff=true, UseCommands=true)
+
+[/Script/GameplayTags.GameplayTagsSettings]
+ImportTagsFromConfig=True
+WarnOnInvalidTags=True
+ClearInvalidTags=False
+AllowEditorTagUnloading=True
+AllowGameTagUnloading=False
+FastReplication=False
+bDynamicReplication=False
+InvalidTagCharacters="\"\',"
+NumBitsForContainerSize=6
+NetIndexFirstBitSegment=16
++GameplayTagList=(Tag="Ability.Melee",DevComment="")
++GameplayTagList=(Tag="Data.Damage",DevComment="")
++GameplayTagList=(Tag="Event.Melee.ComboWindow",DevComment="")
++GameplayTagList=(Tag="Event.Melee.HitWindow",DevComment="")
++GameplayTagList=(Tag="Event.Weapon.ReloadAmmo",DevComment="")
++GameplayTagList=(Tag="Gameplay.Action.Slide",DevComment="")
++GameplayTagList=(Tag="Gameplay.Action.Sprint",DevComment="")
++GameplayTagList=(Tag="Input.Action.Primary",DevComment="")
++GameplayTagList=(Tag="Input.Action.Reload",DevComment="")
++GameplayTagList=(Tag="State.Death",DevComment="")
++GameplayTagList=(Tag="State.Weapon.Reloading",DevComment="")
+
+================================================================================
+FILE: PapugiGame.Target.cs
+PATH: Source/PapugiGame.Target.cs
+================================================================================
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+using UnrealBuildTool;
+using System.Collections.Generic;
+
+public class PapugiGameTarget : TargetRules
+{
+	public PapugiGameTarget(TargetInfo Target) : base(Target)
+	{
+		Type = TargetType.Game;
+		DefaultBuildSettings = BuildSettingsVersion.V7;
+		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;
+		ExtraModuleNames.Add("PapugiGame");
+	}
+}
+
+================================================================================
+FILE: Coop_AICharacter.cpp
+PATH: Source/PapugiGame/Characters/Coop_AICharacter.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Characters/Coop_AICharacter.h"
+#include "Characters/EnemyDataAsset.h"
+#include "Controllers/Coop_AIController.h"
+#include "GAS/Attributes/HealthAttributeSet.h"
+#include "GAS/Attributes/MovementAttributeSet.h"
+#include "AbilitySystemComponent.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "AIController.h"
+#include "BrainComponent.h"
+
+ACoop_AICharacter::ACoop_AICharacter(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer)
+{
+	Team = ETeam::Enemies;
+	AutoPossessAI = EAutoPossessAI::PlacedInWorldOrSpawned;
+
+	SetNetUpdateFrequency(30.0f);
+	SetMinNetUpdateFrequency(5.0f);
+
+	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
+	AbilitySystemComponent->SetIsReplicated(true);
+	AbilitySystemComponent->SetReplicationMode(EGameplayEffectReplicationMode::Minimal);
+
+	HealthAttributeSet = CreateDefaultSubobject<UHealthAttributeSet>(TEXT("HealthAttributeSet"));
+	MovementAttributeSet = CreateDefaultSubobject<UMovementAttributeSet>(TEXT("MovementAttributeSet"));
+
+	if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
+	{
+		MoveComp->DefaultLandMovementMode = MOVE_NavWalking;
+		MoveComp->bEnablePhysicsInteraction = false;
+		MoveComp->bUseControllerDesiredRotation = true;
+	}
+
+	if (USkeletalMeshComponent* MeshComp = GetMesh())
+	{
+		MeshComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+	}
+
+	bUseControllerRotationYaw = false;
+}
+
+UBehaviorTree* ACoop_AICharacter::GetBehaviorTree() const
+{
+	return EnemyData ? EnemyData->BehaviorTree.Get() : nullptr;
+}
+
+void ACoop_AICharacter::BeginPlay()
+{
+	Super::BeginPlay();
+	
+	if (AbilitySystemComponent)
+	{
+		AbilitySystemComponent->InitAbilityActorInfo(this, this);
+
+		InitializeCharacterComponents(AbilitySystemComponent);
+	}
+
+	if (HasAuthority())
+	{
+		InitializeAIStatsAndAbilities();
+	}
+}
+
+void ACoop_AICharacter::InitializeAIStatsAndAbilities()
+{
+	if (!EnemyData || !AbilitySystemComponent)
+	{
+		return;
+	}
+
+	ApplyStartupEffect(EnemyData->BaseStatsEffect);
+
+	for (const TSubclassOf<UGameplayEffect>& EffectClass : EnemyData->StartupEffects)
+	{
+		ApplyStartupEffect(EffectClass);
+	}
+
+	for (const TSubclassOf<UGameplayAbility>& AbilityClass : EnemyData->StartupAbilities)
+	{
+		if (AbilityClass)
+		{
+			AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(AbilityClass, 1, INDEX_NONE, this));
+		}
+	}
+}
+
+void ACoop_AICharacter::ApplyStartupEffect(TSubclassOf<UGameplayEffect> EffectClass)
+{
+	if (!EffectClass || !AbilitySystemComponent)
+	{
+		return;
+	}
+
+	FGameplayEffectContextHandle Context = AbilitySystemComponent->MakeEffectContext();
+	Context.AddInstigator(this, this);
+
+	FGameplayEffectSpecHandle Spec = AbilitySystemComponent->MakeOutgoingSpec(EffectClass, 1.0f, Context);
+	if (Spec.IsValid())
+	{
+		AbilitySystemComponent->ApplyGameplayEffectSpecToSelf(*Spec.Data.Get());
+	}
+}
+
+void ACoop_AICharacter::OnDeathStarted()
+{
+	Super::OnDeathStarted();
+
+	if (HasAuthority())
+	{
+		if (AAIController* AICon = Cast<AAIController>(GetController()))
+		{
+			if (UBrainComponent* Brain = AICon->GetBrainComponent())
+			{
+				Brain->StopLogic(TEXT("Dead"));
+			}
+		}
+
+		DetachFromControllerPendingDestroy();
+
+		SetReplicateMovement(false);
+		SetNetUpdateFrequency(2.0f);
+
+		const float LifeSpan = EnemyData ? EnemyData->CorpseLifeSpan : 6.0f;
+		SetLifeSpan(LifeSpan);
+	}
+}
+
+UAbilitySystemComponent* ACoop_AICharacter::GetAbilitySystemComponent() const
+{
+	return AbilitySystemComponent;
+}
+
+const UEnemyDataAsset* ACoop_AICharacter::GetEnemyData() const
+{
+	return EnemyData;
+}
+
+================================================================================
+FILE: Coop_AICharacter.h
+PATH: Source/PapugiGame/Characters/Coop_AICharacter.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Characters/Coop_CharacterBase.h"
+#include "Interfaces/AIAgent.h"
+#include "Coop_AICharacter.generated.h"
+
+class UAbilitySystemComponent;
+class UHealthAttributeSet;
+class UMovementAttributeSet;
+class UEnemyDataAsset;
+class UGameplayEffect;
+
+UCLASS()
+class PAPUGIGAME_API ACoop_AICharacter : public ACoop_CharacterBase, public IAIAgent
+{
+	GENERATED_BODY()
+	
+public:
+	ACoop_AICharacter(const FObjectInitializer& ObjectInitializer);
+
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+
+	virtual UBehaviorTree* GetBehaviorTree() const override;
+
+	UFUNCTION(BlueprintPure, Category = "Coop|AI")
+	const UEnemyDataAsset* GetEnemyData() const;
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void OnDeathStarted() override;
+
+	void InitializeAIStatsAndAbilities();
+	void ApplyStartupEffect(TSubclassOf<UGameplayEffect> EffectClass);
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Abilities")
+	TObjectPtr<UAbilitySystemComponent> AbilitySystemComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Attributes")
+	TObjectPtr<UHealthAttributeSet> HealthAttributeSet;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Attributes")
+	TObjectPtr<UMovementAttributeSet> MovementAttributeSet;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UEnemyDataAsset> EnemyData;
+};
+
+================================================================================
+FILE: Coop_CharacterBase.cpp
+PATH: Source/PapugiGame/Characters/Coop_CharacterBase.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Characters/Coop_CharacterBase.h"
+#include "Components/Health/HealthComponent.h"
+#include "Components/CapsuleComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "AbilitySystemComponent.h"
+#include "Net/UnrealNetwork.h"
+#include "Components/Movement/BaseMovementComponent.h"
+
+
+ACoop_CharacterBase::ACoop_CharacterBase(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer.SetDefaultSubobjectClass<UBaseMovementComponent>(ACharacter::CharacterMovementComponentName))
+{
+	PrimaryActorTick.bCanEverTick = false;
+
+	HealthComponent = CreateDefaultSubobject<UHealthComponent>(TEXT("HealthComponent"));
+}
+
+void ACoop_CharacterBase::InitializeCharacterComponents(UAbilitySystemComponent* ASC)
+{
+	if (!ASC)
+	{
+		return;
+	}
+
+	if (HealthComponent)
+	{
+		HealthComponent->InitializeHealthComponent(ASC);
+	}
+
+	if (UBaseMovementComponent* MoveComp = Cast<UBaseMovementComponent>(GetCharacterMovement()))
+	{
+		MoveComp->InitializeMovementComponent(ASC);
+	}
+}
+
+void ACoop_CharacterBase::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME(ACoop_CharacterBase, Team);
+	DOREPLIFETIME(ACoop_CharacterBase, bIsDead);
+}
+
+void ACoop_CharacterBase::BeginPlay()
+{
+	Super::BeginPlay();
+	
+	if (HealthComponent)
+	{
+		HealthComponent->OnCharacterDeathDelegate.AddDynamic(this, &ACoop_CharacterBase::HandleDeath);
+	}
+}
+
+void ACoop_CharacterBase::HandleDeath()
+{
+	if (!HasAuthority() || bIsDead)
+	{
+		return;
+	}
+
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
+	{
+		ASC->CancelAbilities();
+	}
+
+	bIsDead = true;
+	OnRep_IsDead();
+}
+
+void ACoop_CharacterBase::OnRep_IsDead()
+{
+	if (!bIsDead)
+	{
+		return;
+	}
+
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
+	{
+		ASC->AddLooseGameplayTag(FGameplayTag::RequestGameplayTag(FName("State.Death")));
+	}
+
+	if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
+	{
+		MoveComp->DisableMovement();
+		MoveComp->StopMovementImmediately();
+	}
+
+	DisableCollision();
+	EnableRagdoll();
+
+	OnDeathStarted();
+}
+
+void ACoop_CharacterBase::DisableCollision()
+{
+	if (UCapsuleComponent* Capsule = GetCapsuleComponent())
+	{
+		Capsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Capsule->SetCollisionResponseToAllChannels(ECR_Ignore);
+	}
+}
+
+void ACoop_CharacterBase::EnableRagdoll()
+{
+	if (USkeletalMeshComponent* MeshComp = GetMesh())
+	{
+		MeshComp->SetCollisionProfileName(TEXT("Ragdoll"));
+		MeshComp->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+		MeshComp->SetSimulatePhysics(true);
+	}
+}
+
+void ACoop_CharacterBase::OnDeathStarted()
+{
+}
+
+bool ACoop_CharacterBase::IsDead() const
+{
+	return bIsDead;
+}
+
+UAbilitySystemComponent* ACoop_CharacterBase::GetAbilitySystemComponent() const
+{
+	return nullptr;
+}
+
+FGenericTeamId ACoop_CharacterBase::GetGenericTeamId() const
+{
+	return TeamUtils::ToGenericTeamId(Team);
+}
+
+void ACoop_CharacterBase::SetGenericTeamId(const FGenericTeamId& NewTeamId)
+{
+	if (HasAuthority())
+	{
+		Team = TeamUtils::FromGenericTeamId(NewTeamId);
+	}
+}
+
+================================================================================
+FILE: Coop_CharacterBase.h
+PATH: Source/PapugiGame/Characters/Coop_CharacterBase.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Character.h"
+#include "AbilitySystemInterface.h"
+#include "GenericTeamAgentInterface.h"
+#include "Core/TeamTypes.h"
+#include "GameplayEffectTypes.h"
+#include "Coop_CharacterBase.generated.h"
+
+class UAbilitySystemComponent;
+class UHealthComponent;
+
+UCLASS(Abstract)
+class PAPUGIGAME_API ACoop_CharacterBase : public ACharacter, public IAbilitySystemInterface, public IGenericTeamAgentInterface
+{
+	GENERATED_BODY()
+
+public:
+	ACoop_CharacterBase(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
+
+	void InitializeCharacterComponents(UAbilitySystemComponent* ASC);
+
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+
+	virtual FGenericTeamId GetGenericTeamId() const override;
+	virtual void SetGenericTeamId(const FGenericTeamId& NewTeamId) override;
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Health")
+	bool IsDead() const;
+
+protected:
+	virtual void BeginPlay() override;
+
+	virtual void OnDeathStarted();
+
+	void DisableCollision();
+	void EnableRagdoll();
+
+	UFUNCTION()
+	void HandleDeath();
+
+	UFUNCTION()
+	void OnRep_IsDead();
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Components")
+	TObjectPtr<UHealthComponent> HealthComponent;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Replicated, Category = "Coop|Team")
+	ETeam Team = ETeam::Neutral;
+
+	UPROPERTY(BlueprintReadOnly, ReplicatedUsing = OnRep_IsDead, Category = "Coop|Health")
+	bool bIsDead = false;
+};
+
+================================================================================
+FILE: Coop_PlayerCharacter.cpp
+PATH: Source/PapugiGame/Characters/Coop_PlayerCharacter.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#include "Characters/Coop_PlayerCharacter.h"
+#include "Components/Movement/Coop_CharacterMovementComponent.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "Components/Health/HealthComponent.h"
+#include "Components/Interaction/InteractionComponent.h"
+#include "Components/ClassSystem/HeroClassComponent.h"
+#include "Core/Coop_PlayerState.h"
+#include "Input/InputConfig.h"
+#include "Camera/CameraComponent.h"
+#include "EnhancedInputComponent.h"
+#include "AbilitySystemComponent.h"
+#include "Abilities/GameplayAbility.h"
+
+ACoop_PlayerCharacter::ACoop_PlayerCharacter(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer.SetDefaultSubobjectClass<UCoop_CharacterMovementComponent>(ACharacter::CharacterMovementComponentName))
+{
+	Team = ETeam::Players;
+
+	CameraComponent = CreateDefaultSubobject<UCameraComponent>(TEXT("CameraComponent"));
+	CameraComponent->SetupAttachment(RootComponent);
+	CameraComponent->bUsePawnControlRotation = true;
+
+	EquipmentComponent = CreateDefaultSubobject<UEquipmentComponent>(TEXT("EquipmentComponent"));
+	HeroClassComponent = CreateDefaultSubobject<UHeroClassComponent>(TEXT("HeroClassComponent"));
+
+	GetMovementComponent()->GetNavAgentPropertiesRef().bCanCrouch = true;
+}
+
+UAbilitySystemComponent* ACoop_PlayerCharacter::GetAbilitySystemComponent() const
+{
+	if (ACoop_PlayerState* PS = GetPlayerState<ACoop_PlayerState>())
+	{
+		return PS->GetAbilitySystemComponent();
+	}
+
+	return nullptr;
+}
+
+void ACoop_PlayerCharacter::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (UCoop_CharacterMovementComponent* CharMovement = Cast<UCoop_CharacterMovementComponent>(GetCharacterMovement()))
+	{
+		CharMovement->OnSlideExitedDelegate.AddUObject(this, &ACoop_PlayerCharacter::StopSliding);
+	}
+}
+
+void ACoop_PlayerCharacter::PossessedBy(AController* NewController)
+{
+	Super::PossessedBy(NewController);
+
+	ACoop_PlayerState* PS = GetPlayerState<ACoop_PlayerState>();
+	if (!PS)
+	{
+		return;
+	}
+
+	UAbilitySystemComponent* ASC = PS->GetAbilitySystemComponent();
+	ASC->InitAbilityActorInfo(PS, this);
+
+	InitializeCharacterComponents(ASC);
+
+	if (HasAuthority() && !bHasInitializedClassAndAbilities)
+	{
+		bHasInitializedClassAndAbilities = true;
+
+		if (HeroClassComponent)
+		{
+			HeroClassComponent->InitializeClass();
+		}
+
+		if (SprintAbilityClass && !SprintAbilityHandle.IsValid())
+		{
+			SprintAbilityHandle = ASC->GiveAbility(FGameplayAbilitySpec(SprintAbilityClass, 1, INDEX_NONE, this));
+		}
+
+		if (SlideAbilityClass && !SlideAbilityHandle.IsValid())
+		{
+			SlideAbilityHandle = ASC->GiveAbility(FGameplayAbilitySpec(SlideAbilityClass, 1, INDEX_NONE, this));
+		}
+	}
+}
+
+void ACoop_PlayerCharacter::OnRep_PlayerState()
+{
+	Super::OnRep_PlayerState();
+
+	if (ACoop_PlayerState* PS = GetPlayerState<ACoop_PlayerState>())
+	{
+		UAbilitySystemComponent* ASC = PS->GetAbilitySystemComponent();
+		ASC->InitAbilityActorInfo(PS, this);
+
+		InitializeCharacterComponents(ASC);
+	}
+}
+
+void ACoop_PlayerCharacter::OnDeathStarted()
+{
+	Super::OnDeathStarted();
+
+	if (IsLocallyControlled())
+	{
+		if (APlayerController* PC = Cast<APlayerController>(GetController()))
+		{
+			DisableInput(PC);
+		}
+	}
+
+	if (HasAuthority())
+	{
+		Drop();
+	}
+}
+
+UInputMappingContext* ACoop_PlayerCharacter::GetPossessInputMapping() const
+{
+	return DefaultInputContext;
+}
+
+bool ACoop_PlayerCharacter::CanPossessed() const
+{
+	return !bIsDead;
+}
+
+void ACoop_PlayerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
+{
+	Super::SetupPlayerInputComponent(PlayerInputComponent);
+
+	if (UEnhancedInputComponent* EIC = CastChecked<UEnhancedInputComponent>(PlayerInputComponent))
+	{
+		if (MoveAction)     EIC->BindAction(MoveAction, ETriggerEvent::Triggered, this, &ACoop_PlayerCharacter::Move);
+		if (LookAction)     EIC->BindAction(LookAction, ETriggerEvent::Triggered, this, &ACoop_PlayerCharacter::Look);
+		if (JumpAction)     EIC->BindAction(JumpAction, ETriggerEvent::Triggered, this, &ACharacter::Jump);
+		if (SprintAction)
+		{
+			EIC->BindAction(SprintAction, ETriggerEvent::Triggered, this, &ACoop_PlayerCharacter::Sprint);
+			EIC->BindAction(SprintAction, ETriggerEvent::Completed, this, &ACoop_PlayerCharacter::StopSprinting);
+		}
+		if (CrouchAction)
+		{
+			EIC->BindAction(CrouchAction, ETriggerEvent::Triggered, this, &ACoop_PlayerCharacter::StartCrouching);
+			EIC->BindAction(CrouchAction, ETriggerEvent::Completed, this, &ACoop_PlayerCharacter::StopCrouching);
+		}
+		if (SlideAction)    EIC->BindAction(SlideAction, ETriggerEvent::Started, this, &ACoop_PlayerCharacter::Slide);
+		if (InteractAction) EIC->BindAction(InteractAction, ETriggerEvent::Started, this, &ACoop_PlayerCharacter::Interact);
+		if (DropAction)     EIC->BindAction(DropAction, ETriggerEvent::Started, this, &ACoop_PlayerCharacter::Drop);
+
+		if (InputConfig)
+		{
+			for (const FCoop_InputAction& Action : InputConfig->InputActions)
+			{
+				if (Action.InputAction && Action.InputTag.IsValid())
+				{
+					EIC->BindAction(Action.InputAction, ETriggerEvent::Started, this, &ACoop_PlayerCharacter::Input_AbilityInputTagPressed, Action.InputTag);
+					EIC->BindAction(Action.InputAction, ETriggerEvent::Completed, this, &ACoop_PlayerCharacter::Input_AbilityInputTagReleased, Action.InputTag);
+					EIC->BindAction(Action.InputAction, ETriggerEvent::Canceled, this, &ACoop_PlayerCharacter::Input_AbilityInputTagReleased, Action.InputTag);
+				}
+			}
+		}
+	}
+}
+
+
+void ACoop_PlayerCharacter::StartCrouching()
+{
+	Super::Crouch(true);
+}
+
+void ACoop_PlayerCharacter::StopCrouching()
+{
+	Super::UnCrouch(true);
+}
+
+void ACoop_PlayerCharacter::Move(const FInputActionValue& InputValue)
+{
+	const FVector2D MoveVector = InputValue.Get<FVector2D>();
+
+	if (Controller)
+	{
+		AddMovementInput(GetActorForwardVector(), MoveVector.Y);
+		AddMovementInput(GetActorRightVector(), MoveVector.X);
+	}
+}
+
+void ACoop_PlayerCharacter::Look(const FInputActionValue& InputValue)
+{
+	const FVector2D LookVector = InputValue.Get<FVector2D>();
+
+	if (Controller)
+	{
+		AddControllerYawInput(LookVector.X);
+		AddControllerPitchInput(LookVector.Y);
+	}
+}
+
+void ACoop_PlayerCharacter::Sprint()
+{
+	ActivateAbilityByClass(SprintAbilityClass);
+}
+
+void ACoop_PlayerCharacter::StopSprinting()
+{
+	CancelAbilityByClass(SprintAbilityClass);
+}
+
+void ACoop_PlayerCharacter::Slide()
+{
+	ActivateAbilityByClass(SlideAbilityClass);
+}
+
+void ACoop_PlayerCharacter::StopSliding()
+{
+	CancelAbilityByClass(SlideAbilityClass);
+}
+
+void ACoop_PlayerCharacter::Interact()
+{
+	if (UInteractionComponent* InteractComp = FindComponentByClass<UInteractionComponent>())
+	{
+		InteractComp->TryInteract();
+	}
+}
+
+void ACoop_PlayerCharacter::Drop()
+{
+	if (UEquipmentComponent* EquipComp = FindComponentByClass<UEquipmentComponent>())
+	{
+		EquipComp->DropItem();
+	}
+}
+
+void ACoop_PlayerCharacter::Input_AbilityInputTagPressed(FGameplayTag InputTag)
+{
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
+	{
+		for (FGameplayAbilitySpec& Spec : ASC->GetActivatableAbilities())
+		{
+			if (Spec.Ability && (Spec.DynamicAbilityTags.HasTagExact(InputTag) || Spec.Ability->AbilityTags.HasTagExact(InputTag)))
+			{
+				ASC->AbilitySpecInputPressed(Spec);
+
+				if (!Spec.IsActive())
+				{
+					ASC->TryActivateAbility(Spec.Handle);
+				}
+			}
+		}
+	}
+}
+
+void ACoop_PlayerCharacter::Input_AbilityInputTagReleased(FGameplayTag InputTag)
+{
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
+	{
+		for (FGameplayAbilitySpec& Spec : ASC->GetActivatableAbilities())
+		{
+			if (Spec.Ability && (Spec.DynamicAbilityTags.HasTagExact(InputTag) || Spec.Ability->AbilityTags.HasTagExact(InputTag)))
+			{
+				ASC->AbilitySpecInputReleased(Spec);
+			}
+		}
+	}
+}
+
+void ACoop_PlayerCharacter::ActivateAbilityByClass(TSubclassOf<class UGameplayAbility> AbilityClass)
+{
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
+	{
+		if (AbilityClass)
+		{
+			ASC->TryActivateAbilityByClass(AbilityClass);
+		}
+	}
+}
+
+void ACoop_PlayerCharacter::CancelAbilityByClass(TSubclassOf<class UGameplayAbility> AbilityClass)
+{
+	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
+	{
+		if (AbilityClass)
+		{
+			ASC->CancelAbility(AbilityClass.GetDefaultObject());
+		}
+	}
+}
+
+================================================================================
+FILE: Coop_PlayerCharacter.h
+PATH: Source/PapugiGame/Characters/Coop_PlayerCharacter.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Characters/Coop_CharacterBase.h"
+#include "Interfaces/Possessable.h"
+#include "InputActionValue.h"
+#include "GameplayAbilitySpecHandle.h"
+#include "GameplayTagContainer.h"
+#include "Coop_PlayerCharacter.generated.h"
+
+class UCameraComponent;
+class UInputComponent;
+class UInputAction;
+class UInputMappingContext;
+class UEquipmentComponent;
+class UHeroClassComponent;
+class UInputConfig;
+class UGameplayAbility;
+
+UCLASS()
+class PAPUGIGAME_API ACoop_PlayerCharacter : public ACoop_CharacterBase, public IPossessable
+{
+	GENERATED_BODY()
+
+public:
+	ACoop_PlayerCharacter(const FObjectInitializer& ObjectInitializer);
+
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+
+	virtual UInputMappingContext* GetPossessInputMapping() const override;
+	virtual bool CanPossessed() const override;
+
+	virtual void PossessedBy(AController* NewController) override;
+	virtual void OnRep_PlayerState() override;
+
+	void StopSliding();
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent) override;
+	virtual void OnDeathStarted() override;
+
+	void StartCrouching();
+	void StopCrouching();
+	void Move(const FInputActionValue& InputValue);
+	void Look(const FInputActionValue& InputValue);
+	void Sprint();
+	void StopSprinting();
+	void Slide();
+	void Interact();
+	void Drop();
+
+	void Input_AbilityInputTagPressed(FGameplayTag InputTag);
+	void Input_AbilityInputTagReleased(FGameplayTag InputTag);
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Components")
+	TObjectPtr<UEquipmentComponent> EquipmentComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Components")
+	TObjectPtr<UHeroClassComponent> HeroClassComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Camera")
+	TObjectPtr<UCameraComponent> CameraComponent;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputMappingContext> DefaultInputContext;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputConfig> InputConfig;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> MoveAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> JumpAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> LookAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> CrouchAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> SprintAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> SlideAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> InteractAction;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Coop|Input")
+	TObjectPtr<UInputAction> DropAction;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Abilities")
+	TSubclassOf<UGameplayAbility> SprintAbilityClass;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Abilities")
+	TSubclassOf<UGameplayAbility> SlideAbilityClass;
+
+private:
+	void ActivateAbilityByClass(TSubclassOf<UGameplayAbility> AbilityClass);
+	void CancelAbilityByClass(TSubclassOf<UGameplayAbility> AbilityClass);
+
+	bool bHasInitializedClassAndAbilities = false;
+	FGameplayAbilitySpecHandle SprintAbilityHandle;
+	FGameplayAbilitySpecHandle SlideAbilityHandle;
+};
+
+================================================================================
+FILE: EnemyDataAsset.cpp
+PATH: Source/PapugiGame/Characters/EnemyDataAsset.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Characters/EnemyDataAsset.h"
+
+================================================================================
+FILE: EnemyDataAsset.h
+PATH: Source/PapugiGame/Characters/EnemyDataAsset.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/DataAsset.h"
+#include "EnemyDataAsset.generated.h"
+
+class UGameplayEffect;
+class UGameplayAbility;
+class UBehaviorTree;
+
+UCLASS()
+class PAPUGIGAME_API UEnemyDataAsset : public UPrimaryDataAsset
+{
+	GENERATED_BODY()
+	
+public:
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Stats")
+	TSubclassOf<UGameplayEffect> BaseStatsEffect;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Stats")
+	TArray<TSubclassOf<UGameplayEffect>> StartupEffects;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Abilities")
+	TArray<TSubclassOf<UGameplayAbility>> StartupAbilities;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|AI")
+	TObjectPtr<UBehaviorTree> BehaviorTree;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Death")
+	float CorpseLifeSpan = 6.0f;
+};
+
+================================================================================
+FILE: HeroClassInfo.cpp
+PATH: Source/PapugiGame/Characters/HeroClassInfo.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Characters/HeroClassInfo.h"
+
+================================================================================
+FILE: HeroClassInfo.h
+PATH: Source/PapugiGame/Characters/HeroClassInfo.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/DataAsset.h"
+#include "HeroClassInfo.generated.h"
+
+class UGameplayEffect;
+class UGameplayAbility;
+class ABaseEquipment;
+
+UCLASS()
+class PAPUGIGAME_API UHeroClassInfo : public UPrimaryDataAsset
+{
+	GENERATED_BODY()
+	
+public:
+	UPROPERTY(EditDefaultsOnly, Category = "Class Info")
+	FName ClassName;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Class Info")
+	FString ClassDescription;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Stats")
+	TSubclassOf<UGameplayEffect> BaseStatsEffect;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Abilities")
+	TArray<TSubclassOf<UGameplayAbility>> ClassAbilities;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Equipment")
+	TSubclassOf<ABaseEquipment> StartingWeapon;
+};
+
+================================================================================
+FILE: HeroClassComponent.cpp
+PATH: Source/PapugiGame/Components/ClassSystem/HeroClassComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#include "Components/ClassSystem/HeroClassComponent.h"
+#include "Characters/HeroClassInfo.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "AbilitySystemComponent.h"
+#include "Core/Coop_PlayerState.h"
+#include "Interfaces/HeroInit.h"
+
+UHeroClassComponent::UHeroClassComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+}
+
+void UHeroClassComponent::InitializeClass()
+{
+	AActor* Actor = GetOwner();
+	if (!Actor || !Actor->HasAuthority())
+	{
+		return;
+	}
+
+	APawn* Pawn = Cast<APawn>(Actor);
+	ACoop_PlayerState* PS = Pawn ? Pawn->GetPlayerState<ACoop_PlayerState>() : nullptr;
+
+	if (PS && PS->GetHeroClassData())
+	{
+		UHeroClassInfo* ClassData = PS->GetHeroClassData();
+		UAbilitySystemComponent* ASC = PS->GetAbilitySystemComponent();
+
+		ApplyEffects(ClassData, ASC, Actor);
+
+		TArray<UActorComponent*> AllComponents;
+		Actor->GetComponents(AllComponents);
+
+		InitOnComponents(AllComponents, PS);
+	}
+}
+
+void UHeroClassComponent::ApplyEffects(UHeroClassInfo* ClassData, UAbilitySystemComponent* ASC, AActor* Actor)
+{
+	if (ASC && ClassData->BaseStatsEffect)
+	{
+		FGameplayEffectContextHandle Context = ASC->MakeEffectContext();
+		Context.AddInstigator(Actor, Actor);
+
+		FGameplayEffectSpecHandle SpecHandle = ASC->MakeOutgoingSpec(ClassData->BaseStatsEffect, 1.0f, Context);
+		if (SpecHandle.IsValid())
+		{
+			ASC->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
+		}
+	}
+}
+
+void UHeroClassComponent::InitOnComponents(TArray<UActorComponent*> AllComponents, ACoop_PlayerState* PS)
+{
+	for (UActorComponent* ActorComp : AllComponents)
+	{
+		if (IHeroInit* Listener = Cast<IHeroInit>(ActorComp))
+		{
+			Listener->OnHeroInitialized(PS->GetHeroClassData());
+		}
+	}
+}
+
+================================================================================
+FILE: HeroClassComponent.h
+PATH: Source/PapugiGame/Components/ClassSystem/HeroClassComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "HeroClassComponent.generated.h"
+
+class UHeroClassInfo;
+class UAbilitySystemComponent;
+class ACoop_PlayerState;
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UHeroClassComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:	
+	UHeroClassComponent();
+
+	void InitializeClass();
+
+private:
+
+	void ApplyEffects(UHeroClassInfo* ClassData, UAbilitySystemComponent* ASC, AActor* Actor);
+
+	void InitOnComponents(TArray<UActorComponent*> AllComponents, ACoop_PlayerState* PS);
+};
+
+================================================================================
+FILE: EquipmentComponent.cpp
+PATH: Source/PapugiGame/Components/Equipment/EquipmentComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#include "Components/Equipment/EquipmentComponent.h"
+#include "Net/UnrealNetwork.h"
+#include "AbilitySystemInterface.h"
+#include "AbilitySystemComponent.h"
+#include "Characters/HeroClassInfo.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Components/SkeletalMeshComponent.h"
+
+UEquipmentComponent::UEquipmentComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+	
+	SetIsReplicatedByDefault(true);
+}
+
+void UEquipmentComponent::BeginPlay()
+{
+	Super::BeginPlay();
+}
+
+void UEquipmentComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME(UEquipmentComponent, CurrentItem);
+}
+
+void UEquipmentComponent::OnRep_CurrentItem(ABaseEquipment* OldItem)
+{
+	UAbilitySystemComponent* ASC = GetOwnerASC(GetOwner());
+
+	if (OldItem)
+	{
+		OldItem->UnequipItem(ASC);
+	}
+
+	if (CurrentItem)
+	{
+		if (USkeletalMeshComponent* Mesh = GetOwnerMesh(GetOwner()))
+		{
+			CurrentItem->EquipItem(ASC, Mesh);
+		}
+	}
+
+	OnEquipmentChanged.Broadcast(CurrentItem);
+}
+
+UAbilitySystemComponent* UEquipmentComponent::GetOwnerASC(AActor* Owner)
+{
+	if (IAbilitySystemInterface* ASI = Cast<IAbilitySystemInterface>(Owner))
+	{
+		return ASI->GetAbilitySystemComponent();
+	}
+	return nullptr;
+}
+
+USkeletalMeshComponent* UEquipmentComponent::GetOwnerMesh(AActor* Owner)
+{
+	if (!Owner)
+	{
+		return nullptr;
+	}
+	
+	return Owner->FindComponentByClass<USkeletalMeshComponent>();
+}
+
+void UEquipmentComponent::OnHeroInitialized(UHeroClassInfo* ClassInfo)
+{
+	if (!ClassInfo || !ClassInfo->StartingWeapon) return;
+
+	FTransform SpawnTransform = GetOwner()->GetActorTransform();
+	ABaseEquipment* SpawnedWeapon = GetWorld()->SpawnActorDeferred<ABaseEquipment>(
+		ClassInfo->StartingWeapon,
+		SpawnTransform, 
+		GetOwner(), 
+		Cast<APawn>(GetOwner()),
+		ESpawnActorCollisionHandlingMethod::AlwaysSpawn
+	);
+
+	if (SpawnedWeapon)
+	{
+		SpawnedWeapon->FinishSpawning(SpawnTransform);
+
+		EquipItem(SpawnedWeapon);
+	}
+}
+
+bool UEquipmentComponent::Server_DropItem_Validate()
+{
+	return true;
+}
+
+void UEquipmentComponent::Server_DropItem_Implementation()
+{
+	if (!CurrentItem)
+	{
+		return;
+	}
+
+	UAbilitySystemComponent* ASC = GetOwnerASC(GetOwner());
+	CurrentItem->UnequipItem(ASC);
+	CurrentItem = nullptr;
+
+	OnEquipmentChanged.Broadcast(nullptr);
+}
+
+bool UEquipmentComponent::Server_EquipItem_Validate(ABaseEquipment* ItemToEquip)
+{
+	return ItemToEquip != nullptr;
+}
+
+void UEquipmentComponent::Server_EquipItem_Implementation(ABaseEquipment* ItemToEquip)
+{
+	if (!ItemToEquip || ItemToEquip == CurrentItem)
+	{
+		return;
+	}
+
+	if (CurrentItem)
+	{
+		Server_DropItem_Implementation();
+	}
+
+	CurrentItem = ItemToEquip;
+
+	AActor* Owner = GetOwner();
+	UAbilitySystemComponent* ItemASC = GetOwnerASC(Owner);
+	USkeletalMeshComponent* ItemMesh = GetOwnerMesh(Owner);
+
+	if (ItemMesh)
+	{
+		CurrentItem->EquipItem(ItemASC, ItemMesh);
+		OnEquipmentChanged.Broadcast(CurrentItem);
+	}
+}
+
+void UEquipmentComponent::EquipItem(ABaseEquipment* ItemToEquip)
+{
+	if (ItemToEquip)
+	{
+		Server_EquipItem(ItemToEquip);
+	}
+}
+
+void UEquipmentComponent::DropItem()
+{
+	if (CurrentItem)
+	{
+		Server_DropItem();
+	}
+}
+
+ABaseEquipment* UEquipmentComponent::GetCurrentItem() const
+{
+	return CurrentItem;
+}
+
+================================================================================
+FILE: EquipmentComponent.h
+PATH: Source/PapugiGame/Components/Equipment/EquipmentComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "Interfaces/HeroInit.h"
+#include "EquipmentComponent.generated.h"
+
+class ABaseEquipment;
+class UAbilitySystemComponent;
+class USkeletalMeshComponent;
+class UHeroClassInfo;
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEquipmentChanged, ABaseEquipment*, NewItem);
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UEquipmentComponent : public UActorComponent, public IHeroInit
+{
+	GENERATED_BODY()
+
+public:	
+	UEquipmentComponent();
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Equipment")
+	void EquipItem(ABaseEquipment* ItemToEquip);
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Equipment")
+	void DropItem();
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Equipment")
+	ABaseEquipment* GetCurrentItem() const;
+		
+	UPROPERTY(BlueprintAssignable, Category = "Coop|Equipment")
+	FOnEquipmentChanged OnEquipmentChanged;
+
+	void OnHeroInitialized(UHeroClassInfo* ClassInfo) override;
+
+protected:
+	virtual void BeginPlay() override;	
+	
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Coop|Equipment", ReplicatedUsing = OnRep_CurrentItem)
+	TObjectPtr<ABaseEquipment> CurrentItem;
+
+	UFUNCTION()
+	void OnRep_CurrentItem(ABaseEquipment* OldItem);
+
+	UFUNCTION(Server, Reliable, WithValidation)
+	void Server_EquipItem(ABaseEquipment* ItemToEquip);
+
+	UFUNCTION(Server, Reliable, WithValidation)
+	void Server_DropItem();	
+	
+private:
+	UAbilitySystemComponent* GetOwnerASC(AActor* Owner);
+	USkeletalMeshComponent* GetOwnerMesh(AActor* Owner);
+};
+
+================================================================================
+FILE: HealthComponent.cpp
+PATH: Source/PapugiGame/Components/Health/HealthComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Components/Health/HealthComponent.h"
+#include "AbilitySystemComponent.h"
+#include "GAS/Attributes/HealthAttributeSet.h"
+
+UHealthComponent::UHealthComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+}
+
+void UHealthComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	UnbindFromASC();
+	Super::EndPlay(EndPlayReason);
+}
+
+void UHealthComponent::InitializeHealthComponent(UAbilitySystemComponent* ASC)
+{
+	if (!ASC)
+	{
+		return;
+	}
+
+	UnbindFromASC();
+	CachedASC = ASC;
+
+	ASC->GetGameplayAttributeValueChangeDelegate(UHealthAttributeSet::GetHealthAttribute())
+		.AddUObject(this, &UHealthComponent::OnHealthChanged);
+
+	ASC->GetGameplayAttributeValueChangeDelegate(UHealthAttributeSet::GetMaxHealthAttribute())
+		.AddUObject(this, &UHealthComponent::OnMaxHealthChanged);
+
+	if (const UHealthAttributeSet* HealthSet = ASC->GetSet<UHealthAttributeSet>())
+	{
+		HealthSet->OnDamageTaken.AddUObject(this, &UHealthComponent::HandleDamageTaken);
+	}
+
+	InitHealth(ASC);
+}
+
+void UHealthComponent::UnbindFromASC()
+{
+	if (UAbilitySystemComponent* ASC = CachedASC.Get())
+	{
+		ASC->GetGameplayAttributeValueChangeDelegate(UHealthAttributeSet::GetHealthAttribute()).RemoveAll(this);
+		ASC->GetGameplayAttributeValueChangeDelegate(UHealthAttributeSet::GetMaxHealthAttribute()).RemoveAll(this);
+
+		if (const UHealthAttributeSet* HealthSet = ASC->GetSet<UHealthAttributeSet>())
+		{
+			HealthSet->OnDamageTaken.RemoveAll(this);
+		}
+	}
+
+	CachedASC.Reset();
+}
+
+float UHealthComponent::GetCurrentHealth() const
+{
+	return CachedASC.IsValid() ? CachedASC->GetNumericAttribute(UHealthAttributeSet::GetHealthAttribute()) : 0.0f;
+}
+
+float UHealthComponent::GetMaxHealth() const
+{
+	return CachedASC.IsValid() ? CachedASC->GetNumericAttribute(UHealthAttributeSet::GetMaxHealthAttribute()) : 0.0f;
+}
+
+void UHealthComponent::OnHealthChanged(const FOnAttributeChangeData& Data)
+{
+	if (UAbilitySystemComponent* ASC = CachedASC.Get())
+	{
+		const float MaxHealth = ASC->GetNumericAttribute(UHealthAttributeSet::GetMaxHealthAttribute());
+		OnHealthChangedDelegate.Broadcast(Data.NewValue, MaxHealth);
+	}
+
+	if (Data.NewValue <= 0.0f && Data.OldValue > 0.0f)
+	{
+		OnCharacterDeathDelegate.Broadcast();
+	}
+}
+
+void UHealthComponent::OnMaxHealthChanged(const FOnAttributeChangeData& Data)
+{
+	if (UAbilitySystemComponent* ASC = CachedASC.Get())
+	{
+		const float CurrentHealth = ASC->GetNumericAttribute(UHealthAttributeSet::GetHealthAttribute());
+		OnHealthChangedDelegate.Broadcast(CurrentHealth, Data.NewValue);
+	}
+}
+
+void UHealthComponent::HandleDamageTaken(AActor* InstigatorActor, float DamageAmount)
+{
+	OnDamageTakenDelegate.Broadcast(InstigatorActor, DamageAmount);
+}
+
+void UHealthComponent::InitHealth(UAbilitySystemComponent* ASC)
+{
+	float CurrentHealth = ASC->GetNumericAttribute(UHealthAttributeSet::GetHealthAttribute());
+	float MaxHealth = ASC->GetNumericAttribute(UHealthAttributeSet::GetMaxHealthAttribute());
+
+	OnHealthChangedDelegate.Broadcast(CurrentHealth, MaxHealth);
+}
+
+================================================================================
+FILE: HealthComponent.h
+PATH: Source/PapugiGame/Components/Health/HealthComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "GameplayEffectTypes.h"
+#include "HealthComponent.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnCharacterDeathSignature);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnHealthChanged, float, CurrentHealth, float, MaxHealth);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnDamageTaken, AActor*, InstigatorActor, float, DamageAmount);
+
+class UAbilitySystemComponent;
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UHealthComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:	
+
+	UHealthComponent();
+
+	UPROPERTY(BlueprintAssignable, Category = "Coop|Health")
+	FOnCharacterDeathSignature OnCharacterDeathDelegate;
+
+	UPROPERTY(BlueprintAssignable, Category = "Coop|Health")
+	FOnHealthChanged OnHealthChangedDelegate;
+
+	UPROPERTY(BlueprintAssignable, Category = "Coop|Health")
+	FOnDamageTaken OnDamageTakenDelegate;
+
+	void InitializeHealthComponent(UAbilitySystemComponent* ASC);
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Health")
+	float GetCurrentHealth() const;
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Health")
+	float GetMaxHealth() const;
+
+protected: 
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void OnHealthChanged(const FOnAttributeChangeData& Data);
+	virtual void OnMaxHealthChanged(const FOnAttributeChangeData& Data);
+	void HandleDamageTaken(AActor* InstigatorActor, float DamageAmount);
+
+private:
+	void InitHealth(UAbilitySystemComponent* ASC);
+	void UnbindFromASC();
+
+	TWeakObjectPtr<UAbilitySystemComponent> CachedASC;
+};
+
+================================================================================
+FILE: InteractionComponent.cpp
+PATH: Source/PapugiGame/Components/Interaction/InteractionComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Components/Interaction/InteractionComponent.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/Controller.h"
+#include "Engine/World.h"
+#include "Interfaces/Interactable.h"
+
+UInteractionComponent::UInteractionComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+}
+
+
+void UInteractionComponent::BeginPlay()
+{
+	Super::BeginPlay();
+
+	APawn* OwnerPawn = Cast<APawn>(GetOwner());
+
+	if (OwnerPawn && OwnerPawn->IsLocallyControlled())
+	{
+		if (UWorld* World = GetWorld())
+		{
+			float ActualFrequency = (TraceFrequency > 0.0f) ? TraceFrequency : 0.1f;
+
+			World->GetTimerManager().SetTimer(
+				TimerHandle_Interaction,
+				this,
+				&UInteractionComponent::UpdateFocus,
+				ActualFrequency,
+				true
+			);
+		}
+	}
+}
+
+void UInteractionComponent::UpdateFocus()
+{
+	AActor* HitInteractable = PerformInteractionTrace();
+
+	ProcessNewFocus(HitInteractable);
+}
+
+bool UInteractionComponent::GetTracePoints(FVector& OutStart, FVector& OutEnd) const
+{
+	APawn* PawnOwner = Cast<APawn>(GetOwner());
+	if (!PawnOwner || !PawnOwner->GetController())
+	{
+		return false;
+	}
+
+	FRotator ViewRotation;
+	PawnOwner->GetController()->GetPlayerViewPoint(OutStart, ViewRotation);
+	OutEnd = OutStart + (ViewRotation.Vector() * InteractionDistance);
+
+	return true;
+}
+
+TObjectPtr<AActor> UInteractionComponent::PerformInteractionTrace() const
+{
+	FVector TraceStart, TraceEnd;
+	if (!GetTracePoints(TraceStart, TraceEnd))
+	{
+		return nullptr;
+	}
+
+	FCollisionQueryParams CollisionParams;
+	CollisionParams.AddIgnoredActor(GetOwner());
+
+	FHitResult HitResult;
+	bool bHit = GetWorld()->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECC_Visibility, CollisionParams);
+
+	if (bHit && HitResult.GetActor() && HitResult.GetActor()->Implements<UInteractable>())
+	{
+		return HitResult.GetActor();
+	}
+
+	return nullptr;
+}
+
+void UInteractionComponent::ProcessNewFocus(AActor* NewFocus)
+{
+	if (NewFocus != CurrentFocus)
+	{
+		CurrentFocus = NewFocus;
+		OnFocusChanged.Broadcast(CurrentFocus);
+	}
+}
+
+void UInteractionComponent::TryInteract()
+{
+	if (CurrentFocus)
+	{
+		if (GetOwner()->HasAuthority())
+		{ 
+			IInteractable::Execute_Interact(CurrentFocus, GetOwner());
+		}
+		else
+		{
+			Server_Interact(CurrentFocus);
+		}
+		
+	}
+}
+
+void UInteractionComponent::Server_Interact_Implementation(AActor* InteractableTarget)
+{
+	AActor* OwnerActor = GetOwner();
+	if (!OwnerActor || !IsValid(InteractableTarget) || !InteractableTarget->Implements<UInteractable>())
+	{
+		return;
+	}
+
+	const float MaxAllowedDist = (InteractionDistance > 0.0f ? InteractionDistance : 300.0f) * 1.5f;
+	if (FVector::DistSquared(OwnerActor->GetActorLocation(), InteractableTarget->GetActorLocation()) > FMath::Square(MaxAllowedDist))
+	{
+		return;
+	}
+
+	IInteractable::Execute_Interact(InteractableTarget, OwnerActor);
+}
+
+================================================================================
+FILE: InteractionComponent.h
+PATH: Source/PapugiGame/Components/Interaction/InteractionComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "InteractionComponent.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnInteractionFocusChanged, AActor*, NewFocus);
+
+class AActor;
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UInteractionComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:	
+	UInteractionComponent();
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Interaction")
+	void TryInteract();
+
+	UFUNCTION(Server, Reliable)
+	void Server_Interact(AActor* InteractableTarget);
+
+	UPROPERTY(BlueprintAssignable, Category = "Coop|Interaction")
+	FOnInteractionFocusChanged OnFocusChanged;
+
+protected:
+	virtual void BeginPlay() override;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|Interaction")
+	float InteractionDistance = 300.0f;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|Interaction")
+	float TraceFrequency = 0.1f;
+
+	UPROPERTY(Transient, EditDefaultsOnly, Category = "Coop|Interaction")
+	TObjectPtr<AActor> CurrentFocus;
+
+	FTimerHandle TimerHandle_Interaction;
+
+	void UpdateFocus();
+	
+private:
+	bool GetTracePoints(FVector& OutStart, FVector& OutEnd) const;
+	TObjectPtr<AActor> PerformInteractionTrace() const;
+	void ProcessNewFocus(AActor* NewFocus);
+		
+};
+
+================================================================================
+FILE: BaseMovementComponent.cpp
+PATH: Source/PapugiGame/Components/Movement/BaseMovementComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Components/Movement/BaseMovementComponent.h"
+#include "GAS/Attributes/MovementAttributeSet.h"
+#include "AbilitySystemComponent.h"
+
+void UBaseMovementComponent::InitializeMovementComponent(UAbilitySystemComponent* ASC)
+{
+	if (!ASC)
+	{
+		return;
+	}
+
+	FGameplayAttribute GA = UMovementAttributeSet::GetMoveSpeedAttribute();
+
+	FOnGameplayAttributeValueChange& MoveSpeedDelegate = ASC->GetGameplayAttributeValueChangeDelegate(GA);
+	MoveSpeedDelegate.RemoveAll(this);
+	MoveSpeedDelegate.AddUObject(this, &UBaseMovementComponent::OnMoveSpeedChanged);
+
+	if (ASC->HasAttributeSetForAttribute(GA))
+	{
+		MaxWalkSpeed = ASC->GetNumericAttribute(GA);
+	}
+}
+
+void UBaseMovementComponent::OnMoveSpeedChanged(const FOnAttributeChangeData& Data)
+{
+	MaxWalkSpeed = Data.NewValue;
+}
+
+================================================================================
+FILE: BaseMovementComponent.h
+PATH: Source/PapugiGame/Components/Movement/BaseMovementComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameplayEffectTypes.h"
+#include "BaseMovementComponent.generated.h"
+
+class UAbilitySystemComponent;
+
+UCLASS()
+class PAPUGIGAME_API UBaseMovementComponent : public UCharacterMovementComponent
+{
+	GENERATED_BODY()
+	
+public:
+	virtual void InitializeMovementComponent(UAbilitySystemComponent* ASC);
+
+protected:
+	virtual void OnMoveSpeedChanged(const FOnAttributeChangeData& Data);
+};
+
+================================================================================
+FILE: Coop_CharacterMovementComponent.cpp
+PATH: Source/PapugiGame/Components/Movement/Coop_CharacterMovementComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Components/Movement/Coop_CharacterMovementComponent.h"
+#include "GAS/Attributes/MovementAttributeSet.h"
+#include "AbilitySystemComponent.h"
+#include "GameFramework/Character.h"
+
+void UCoop_CharacterMovementComponent::InitializeMovementComponent(UAbilitySystemComponent* ASC)
+{
+	Super::InitializeMovementComponent(ASC);
+
+	if (!ASC)
+	{
+		return;
+	}
+
+	FGameplayAttribute GA = UMovementAttributeSet::GetSpeedSprintAttribute();
+
+	FOnGameplayAttributeValueChange& SprintDelegate = ASC->GetGameplayAttributeValueChangeDelegate(GA);
+	SprintDelegate.RemoveAll(this);
+	SprintDelegate.AddUObject(this, &UCoop_CharacterMovementComponent::OnSprintSpeedChanged);
+
+	if (ASC->HasAttributeSetForAttribute(GA))
+	{
+		MaxSprintSpeed = ASC->GetNumericAttribute(GA);
+	}
+}
+
+void UCoop_CharacterMovementComponent::OnSprintSpeedChanged(const FOnAttributeChangeData& Data)
+{
+	MaxSprintSpeed = Data.NewValue;
+}
+
+void UCoop_CharacterMovementComponent::UpdateSlideFloor()
+{
+	FindFloor(UpdatedComponent->GetComponentLocation(), CurrentFloor, false, nullptr);
+	if (!CurrentFloor.IsWalkableFloor())
+	{
+		ExitSlide();
+		return;
+	}
+}
+
+bool UCoop_CharacterMovementComponent::IsReachedSlideLimits(float CurrentSpeed)
+{
+	if ((CurrentSlideTime > MinSlideDuration) || CurrentSpeed < MinSlideSpeed)
+	{
+		ExitSlide();
+		return false;
+	}
+	return true;
+}
+
+void UCoop_CharacterMovementComponent::ExitSlide()
+{
+	MovementAction = EMovementAction::None;
+
+	SetMovementMode(CurrentFloor.IsWalkableFloor() ? MOVE_Walking : MOVE_Falling);
+
+	if (OnSlideExitedDelegate.IsBound())
+	{
+		OnSlideExitedDelegate.Broadcast();
+	}
+}
+
+float UCoop_CharacterMovementComponent::CalculateFrictionForSlide()
+{
+	return (CurrentSlideTime < MinSlideDuration) ? SlideFriction * MinSlidingFrictionMultiplier : SlideFriction * MaxSlidingFrictionMultiplier;
+}
+
+float UCoop_CharacterMovementComponent::ApplySlideInputAcceleration(float deltaTime, float CurrentSpeed, float CurrentFriction)
+{
+	FVector InputDir = Acceleration.GetSafeNormal2D();
+
+	if (InputDir.IsNearlyZero())
+	{
+		return CurrentFriction;
+	}
+
+	float Dot = FVector::DotProduct(InputDir, Velocity.GetSafeNormal2D());
+	if (Dot < -0.1f)
+	{
+		return SlideFriction * MaxSlidingFrictionMultiplier;
+	}
+
+	Velocity += InputDir * SteeringForce * deltaTime;
+	Velocity = Velocity.GetSafeNormal2D() * CurrentSpeed;
+
+	return CurrentFriction;
+}
+
+void UCoop_CharacterMovementComponent::ApplySlideSlopeBoost(float deltaTime)
+{
+	FVector FloorNormal = CurrentFloor.HitResult.Normal;
+	FVector GravityDir = FVector(0.f, 0.f, -1.f);
+	FVector SlopeRight = FVector::CrossProduct(GravityDir, FloorNormal).GetSafeNormal();
+	FVector DownhillDirection = FVector::CrossProduct(FloorNormal, SlopeRight).GetSafeNormal();
+	float SlopeSteepness = 1.0f - FloorNormal.Z;
+
+	float MovementDot = FVector::DotProduct(Velocity.GetSafeNormal(), DownhillDirection);
+
+	FVector SlopeForce = DownhillDirection * SlideBoost * SlopeSteepness * deltaTime;
+
+	Velocity += (MovementDot < 0.0f) ? SlopeForce * UphillResistance : SlopeForce;
+}
+
+void UCoop_CharacterMovementComponent::PerformSlideMovement(float deltaTime)
+{
+	FVector ProjectedVelocity = FVector::VectorPlaneProject(Velocity, CurrentFloor.HitResult.Normal);
+	FVector AdjustedVelocity = ProjectedVelocity * deltaTime;
+
+	FHitResult Hit(1.f);
+	SafeMoveUpdatedComponent(AdjustedVelocity, UpdatedComponent->GetComponentQuat(), true, Hit);
+
+	if (Hit.IsValidBlockingHit())
+	{
+		HandleImpact(Hit, deltaTime, AdjustedVelocity);
+		SlideAlongSurface(AdjustedVelocity, 1.f - Hit.Time, Hit.Normal, Hit, true);
+	}
+}
+
+void UCoop_CharacterMovementComponent::SetCustomMovementAction(EMovementAction MovementActionToTrigger)
+{
+	if (MovementAction == EMovementAction::Slide && MovementActionToTrigger != EMovementAction::Slide)
+	{
+		return;
+	}
+
+	MovementAction = MovementActionToTrigger;
+
+	switch (MovementActionToTrigger)
+	{
+	case EMovementAction::Slide:
+		SetMovementMode(MOVE_Custom);
+		CurrentSlideTime = 0.0f;
+		Velocity += Velocity.GetSafeNormal2D() * 600.f;
+		break;
+	case EMovementAction::Sprint:
+		break;
+	default:
+		if (MovementMode == MOVE_Custom)
+		{
+			SetMovementMode(MOVE_Walking);
+		}
+		break;
+	}
+}
+
+void UCoop_CharacterMovementComponent::PhysSlide(float deltaTime, int32 Iterations)
+{
+	if (Iterations >= MaxSimulationIterations || deltaTime < MIN_TICK_TIME)
+	{
+		return;
+	}
+
+	CurrentSlideTime += deltaTime;
+
+	UpdateSlideFloor();
+
+	float CurrentSpeed = Velocity.Size2D();
+
+	if (!IsReachedSlideLimits(CurrentSpeed))
+	{
+		return;
+	}
+
+	float DynamicFriction = CalculateFrictionForSlide();
+	DynamicFriction = ApplySlideInputAcceleration(deltaTime, CurrentSpeed, DynamicFriction);
+
+	Velocity = Velocity.GetSafeNormal2D() * FMath::Max(CurrentSpeed - (DynamicFriction * deltaTime), 0.f);
+
+	ApplySlideSlopeBoost(deltaTime);
+
+	PerformSlideMovement(deltaTime);
+}
+
+void UCoop_CharacterMovementComponent::UpdateFromCompressedFlags(uint8 Flags)
+{
+	Super::UpdateFromCompressedFlags(Flags);
+
+	MovementAction = static_cast<EMovementAction>((Flags >> 4) & 0x0F);
+
+	if (MovementAction != EMovementAction::Slide && MovementMode == MOVE_Custom)
+	{
+		SetMovementMode(CurrentFloor.IsWalkableFloor() ? MOVE_Walking : MOVE_Falling);
+	}
+}
+
+FNetworkPredictionData_Client* UCoop_CharacterMovementComponent::GetPredictionData_Client() const
+{
+	if (!ClientPredictionData)
+	{
+		UCoop_CharacterMovementComponent* MutableThis = const_cast<UCoop_CharacterMovementComponent*>(this);
+		MutableThis->ClientPredictionData = new FNetworkPredictionData_Client_Coop(*this);
+	}
+
+	return ClientPredictionData;
+}
+
+void UCoop_CharacterMovementComponent::FSaveMove_Coop::Clear()
+{
+	Super::Clear();
+
+	SavedMovementAction = EMovementAction::None;
+}
+
+void UCoop_CharacterMovementComponent::FSaveMove_Coop::SetMoveFor(ACharacter* C, float InDeltaTime, FVector const& NewAccel, FNetworkPredictionData_Client_Character& ClientData)
+{
+	Super::SetMoveFor(C, InDeltaTime, NewAccel, ClientData);
+
+	if (UCoop_CharacterMovementComponent* CharacterMovement = Cast<UCoop_CharacterMovementComponent>(C->GetCharacterMovement()))
+	{
+		SavedMovementAction = CharacterMovement->MovementAction;
+	}
+}
+
+void UCoop_CharacterMovementComponent::FSaveMove_Coop::PrepMoveFor(ACharacter* C)
+{
+	Super::PrepMoveFor(C);
+
+	if (UCoop_CharacterMovementComponent* CharacterMovement = Cast<UCoop_CharacterMovementComponent>(C->GetCharacterMovement()))
+	{
+		CharacterMovement->MovementAction = SavedMovementAction;
+	}
+}
+
+bool UCoop_CharacterMovementComponent::FSaveMove_Coop::CanCombineWith(const FSavedMovePtr& NewMove, ACharacter* InCharacter, float MaxDelta) const
+{
+	FSaveMove_Coop* NewCoopMove = static_cast<FSaveMove_Coop*>(NewMove.Get());
+
+	if (SavedMovementAction != NewCoopMove->SavedMovementAction)
+	{
+		return false;
+	}
+
+	return Super::CanCombineWith(NewMove, InCharacter, MaxDelta);
+}
+
+uint8 UCoop_CharacterMovementComponent::FSaveMove_Coop::GetCompressedFlags() const
+{
+	uint8 Result = Super::GetCompressedFlags();
+
+	Result |= (static_cast<uint8>(SavedMovementAction) & 0x0F) << 4;
+
+	return Result;
+}
+
+void UCoop_CharacterMovementComponent::OnMovementUpdated(float DeltaTime, const FVector& OldLocation, const FVector& OldVelocity)
+{
+	Super::OnMovementUpdated(DeltaTime, OldLocation, OldVelocity);
+
+	if (!CharacterOwner)
+	{
+		return;
+	}
+
+	float TransitionSpeed = 2.0f;
+
+	SprintTime = (MovementAction == EMovementAction::Sprint) 
+		? FMath::Min(SprintTime + (DeltaTime * TransitionSpeed), 1.0f) 
+		: FMath::Max(SprintTime - (DeltaTime * TransitionSpeed), 0.0f);
+}
+
+float UCoop_CharacterMovementComponent::GetMaxSpeed() const
+{
+	if (SprintTime > 0.0f)
+	{
+		return FMath::Lerp(MaxWalkSpeed, MaxSprintSpeed, SprintTime);
+	}
+	
+	return Super::GetMaxSpeed();
+}
+
+void UCoop_CharacterMovementComponent::PhysCustom(float deltaTime, int32 Iterations)
+{
+	if (!CharacterOwner)
+	{
+		return;
+	}
+
+	switch (MovementAction)
+	{
+	case EMovementAction::Slide:
+		PhysSlide(deltaTime, Iterations);
+		break;
+	default: 
+		break;
+	}
+
+	Super::PhysCustom(deltaTime, Iterations);
+}
+
+FSavedMovePtr UCoop_CharacterMovementComponent::FNetworkPredictionData_Client_Coop::AllocateNewMove()
+{
+	return FSavedMovePtr(new FSaveMove_Coop());
+}
+
+UCoop_CharacterMovementComponent::FNetworkPredictionData_Client_Coop::FNetworkPredictionData_Client_Coop(const UCharacterMovementComponent& ClientMovement)
+	: Super(ClientMovement)
+{
+}
+
+================================================================================
+FILE: Coop_CharacterMovementComponent.h
+PATH: Source/PapugiGame/Components/Movement/Coop_CharacterMovementComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Components/Movement/BaseMovementComponent.h"
+#include "Coop_CharacterMovementComponent.generated.h"
+
+UENUM(BlueprintType)
+enum class EMovementAction : uint8
+{
+	None,
+	Sprint,
+	Slide,
+};
+
+DECLARE_MULTICAST_DELEGATE(FOnSlideExitedSignature);
+
+UCLASS()
+class PAPUGIGAME_API UCoop_CharacterMovementComponent : public UBaseMovementComponent
+{
+	GENERATED_BODY()
+
+private:
+	float SprintTime = 0.0f;
+	float CurrentSlideTime = 0.0f;
+
+	void UpdateSlideFloor();
+	bool IsReachedSlideLimits(float CurrentSpeed);
+	void ExitSlide();
+	float CalculateFrictionForSlide();
+	float ApplySlideInputAcceleration(float deltaTime, float CurrentSpeed, float CurrentFriction);
+	void ApplySlideSlopeBoost(float deltaTime);
+	void PerformSlideMovement(float deltaTime);
+
+public:
+	FOnSlideExitedSignature OnSlideExitedDelegate;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float MaxSprintSpeed = 1200.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float MinSprintSpeed = 700.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float MinSlideSpeed = 100.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float SlideBoost = 2000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float SlideFriction = 500.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float MinSlideDuration = 0.6f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float MaxSlidingFrictionMultiplier = 3.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float MinSlidingFrictionMultiplier = 0.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float SteeringForce = 300.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement", meta = (ClampMin = "0.0"))
+	float UphillResistance = 30.0f;
+
+	EMovementAction MovementAction;
+
+	void SetCustomMovementAction(EMovementAction MovementActionToTrigger);
+	void PhysSlide(float deltaTime, int32 Iterations);
+
+	virtual void UpdateFromCompressedFlags(uint8 Flags) override;
+	virtual FNetworkPredictionData_Client* GetPredictionData_Client() const override;
+	virtual void OnMovementUpdated(float DeltaSeconds, const FVector& OldLocation, const FVector& OldVelociry);
+	virtual float GetMaxSpeed() const override;
+	virtual void PhysCustom(float deltaTime, int32 Iterations) override;
+
+	virtual void InitializeMovementComponent(UAbilitySystemComponent* ASC) override;
+
+protected:
+	void OnSprintSpeedChanged(const FOnAttributeChangeData& Data);
+
+	class FSaveMove_Coop : public FSavedMove_Character
+	{
+	public:
+		typedef FSavedMove_Character Super;
+
+		EMovementAction SavedMovementAction = EMovementAction::None;
+
+		virtual void Clear() override;
+		virtual void SetMoveFor(ACharacter* C, float InDeltaTime, FVector const& NewAccel, class FNetworkPredictionData_Client_Character& ClientData) override;
+		virtual void PrepMoveFor(ACharacter* C) override;
+		virtual bool CanCombineWith(const FSavedMovePtr& NewCoopMove, ACharacter* InCharacter, float MaxDelta) const override;
+		virtual uint8 GetCompressedFlags() const override;
+	};
+
+	class FNetworkPredictionData_Client_Coop : public FNetworkPredictionData_Client_Character
+	{
+	public:
+		typedef FNetworkPredictionData_Client_Character Super;
+
+		FNetworkPredictionData_Client_Coop(const UCharacterMovementComponent& ClientMovement);
+
+		virtual FSavedMovePtr AllocateNewMove() override;
+	};
+};
+
+================================================================================
+FILE: Coop_AIController.cpp
+PATH: Source/PapugiGame/Controllers/Coop_AIController.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Controllers/Coop_AIController.h"
+
+================================================================================
+FILE: Coop_AIController.h
+PATH: Source/PapugiGame/Controllers/Coop_AIController.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "AIController.h"
+#include "Perception/AIPerceptionTypes.h"
+#include "Coop_AIController.generated.h"
+
+class UAIPerceptionComponent;
+class UAISenseConfig_Sight;
+class UAISenseConfig_Damage;
+
+UCLASS()
+class PAPUGIGAME_API ACoop_AIController : public AAIController
+{
+	GENERATED_BODY()
+
+};
+
+================================================================================
+FILE: Coop_PlayerController.cpp
+PATH: Source/PapugiGame/Controllers/Coop_PlayerController.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Controllers/Coop_PlayerController.h"
+#include "Interfaces/Possessable.h"
+#include "Blueprint/UserWidget.h"
+#include "EnhancedInputSubsystems.h"
+#include "InputMappingContext.h"
+
+void ACoop_PlayerController::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (IsLocalController() && HUDWidgetClass)
+	{
+		HUDWidgetInstance = CreateWidget<UUserWidget>(this, HUDWidgetClass);
+		if (HUDWidgetInstance)
+		{
+			HUDWidgetInstance->AddToViewport();
+		}
+	}
+}
+
+void ACoop_PlayerController::ReceivedPlayer()
+{
+	Super::ReceivedPlayer();
+
+	RefreshPossessInputContext(GetPawn());
+}
+
+void ACoop_PlayerController::SetPawn(APawn* InPawn)
+{
+	Super::SetPawn(InPawn);
+
+	RefreshPossessInputContext(InPawn);
+}
+
+void ACoop_PlayerController::AcknowledgePossession(APawn* P)
+{
+	Super::AcknowledgePossession(P);
+
+	RefreshPossessInputContext(P);
+}
+
+void ACoop_PlayerController::RefreshPossessInputContext(APawn* TargetPawn)
+{
+	if (!IsLocalController())
+	{
+		return;
+	}
+
+	UEnhancedInputLocalPlayerSubsystem* InputSystem = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer());
+	if (!InputSystem)
+	{
+		return;
+	}
+
+	UInputMappingContext* DesiredIMC = nullptr;
+	if (const IPossessable* Possessable = Cast<IPossessable>(TargetPawn))
+	{
+		DesiredIMC = Possessable->GetPossessInputMapping();
+	}
+
+	if (ActivePossessIMC.Get() == DesiredIMC)
+	{
+		return;
+	}
+
+	if (ActivePossessIMC.IsValid())
+	{
+		InputSystem->RemoveMappingContext(ActivePossessIMC.Get());
+		ActivePossessIMC.Reset();
+	}
+
+	if (DesiredIMC)
+	{
+		InputSystem->AddMappingContext(DesiredIMC, 0);
+		ActivePossessIMC = DesiredIMC;
+	}
+}
+
+================================================================================
+FILE: Coop_PlayerController.h
+PATH: Source/PapugiGame/Controllers/Coop_PlayerController.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/PlayerController.h"
+#include "Coop_PlayerController.generated.h"
+
+class UUserWidget;
+class UInputMappingContext;
+
+UCLASS()
+class PAPUGIGAME_API ACoop_PlayerController : public APlayerController
+{
+	GENERATED_BODY()
+	
+public:
+	virtual void ReceivedPlayer() override;
+	virtual void SetPawn(APawn* InPawn) override;
+	virtual void AcknowledgePossession(APawn* P) override;
+
+protected:
+	virtual void BeginPlay() override;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|UI")
+	TSubclassOf<class UUserWidget> HUDWidgetClass;
+		
+	UPROPERTY()
+	TObjectPtr<UUserWidget> HUDWidgetInstance;
+
+private:
+	
+	void RefreshPossessInputContext(APawn* TargetPawn);
+
+	TWeakObjectPtr<UInputMappingContext> ActivePossessIMC;
+};
+
+================================================================================
+FILE: Coop_GameState.cpp
+PATH: Source/PapugiGame/Core/Coop_GameState.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Core/Coop_GameState.h"
+#include "Net/UnrealNetwork.h"
+
+void ACoop_GameState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME(ACoop_GameState, bFriendlyFireEnabled);
+	DOREPLIFETIME(ACoop_GameState, FriendlyFireMultiplier);
+}
+
+void ACoop_GameState::SetFriendlyFireEnabled(bool bEnabled)
+{
+	if (HasAuthority())
+	{
+		bFriendlyFireEnabled = bEnabled;
+	}
+}
+
+void ACoop_GameState::SetFriendlyFireMultiplier(float NewMultiplier)
+{
+	if (HasAuthority())
+	{
+		FriendlyFireMultiplier = FMath::Max(0.0f, NewMultiplier);
+	}
+}
+
+================================================================================
+FILE: Coop_GameState.h
+PATH: Source/PapugiGame/Core/Coop_GameState.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/GameStateBase.h"
+#include "Coop_GameState.generated.h"
+
+
+UCLASS()
+class PAPUGIGAME_API ACoop_GameState : public AGameStateBase
+{
+	GENERATED_BODY()
+
+public:
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Rules")
+	bool IsFriendlyFireEnabled() const { return bFriendlyFireEnabled; }
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Rules")
+	float GetFriendlyFireMultiplier() const { return FriendlyFireMultiplier; }
+
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Coop|Rules")
+	void SetFriendlyFireEnabled(bool bEnabled);
+
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Coop|Rules")
+	void SetFriendlyFireMultiplier(float NewMultiplier);
+
+protected:
+	UPROPERTY(Replicated, EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Rules")
+	bool bFriendlyFireEnabled = true;
+
+	UPROPERTY(Replicated, EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Rules", meta = (ClampMin = "0.0", ClampMax = "2.0"))
+	float FriendlyFireMultiplier = 0.5f;
+};
+
+================================================================================
+FILE: Coop_PlayerState.cpp
+PATH: Source/PapugiGame/Core/Coop_PlayerState.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Core/Coop_PlayerState.h"
+#include "AbilitySystemComponent.h"
+#include "GAS/Attributes/HealthAttributeSet.h"
+#include "GAS/Attributes/MovementAttributeSet.h"
+#include "Net/UnrealNetwork.h"
+
+ACoop_PlayerState::ACoop_PlayerState()
+{
+	bReplicates = true;
+
+	AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
+	AbilitySystemComponent->SetIsReplicated(true);
+	AbilitySystemComponent->SetReplicationMode(EGameplayEffectReplicationMode::Mixed);
+
+	HealthAttributeSet = CreateDefaultSubobject<UHealthAttributeSet>(TEXT("HealthAttributeSet"));
+	MovementAttributeSet = CreateDefaultSubobject<UMovementAttributeSet>(TEXT("MovementAttributeSet"));
+
+	NetUpdateFrequency = 128.0f;
+}
+
+UAbilitySystemComponent* ACoop_PlayerState::GetAbilitySystemComponent() const
+{
+	return AbilitySystemComponent;
+}
+
+void ACoop_PlayerState::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME(ACoop_PlayerState, SelectedClassData);
+}
+
+UHeroClassInfo* ACoop_PlayerState::GetHeroClassData() const
+{
+	return SelectedClassData;
+}
+
+void ACoop_PlayerState::OnRep_SelectedClass()
+{
+	if (OnPlayerClassUpdatedDelegate.IsBound())
+	{
+		OnPlayerClassUpdatedDelegate.Broadcast(SelectedClassData);
+	}
+}
+
+================================================================================
+FILE: Coop_PlayerState.h
+PATH: Source/PapugiGame/Core/Coop_PlayerState.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/PlayerState.h"
+#include "AbilitySystemInterface.h"
+#include "Characters/HeroClassInfo.h"
+#include "Coop_PlayerState.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnPlayerClassUpdated, UHeroClassInfo*, NewClassData);
+
+class UAbilitySystemComponent;
+class UHealthAttributeSet;
+class UMovementAttributeSet;
+
+UCLASS()
+class PAPUGIGAME_API ACoop_PlayerState : public APlayerState, public IAbilitySystemInterface
+{
+	GENERATED_BODY()
+
+public:
+	ACoop_PlayerState();
+
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	UHeroClassInfo* GetHeroClassData() const;
+
+	UPROPERTY(BlueprintAssignable)
+	FOnPlayerClassUpdated OnPlayerClassUpdatedDelegate;
+
+protected:
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Abilities")
+	TObjectPtr<UAbilitySystemComponent> AbilitySystemComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Attributes")
+	TObjectPtr<UHealthAttributeSet> HealthAttributeSet;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Attributes")
+	TObjectPtr<UMovementAttributeSet> MovementAttributeSet;
+
+	UPROPERTY(ReplicatedUsing = OnRep_SelectedClass)
+	TObjectPtr<UHeroClassInfo> SelectedClassData;
+
+	UFUNCTION()
+	virtual void OnRep_SelectedClass();
+	
+};
+
+================================================================================
+FILE: TeamTypes.cpp
+PATH: Source/PapugiGame/Core/TeamTypes.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Core/TeamTypes.h"
+
+================================================================================
+FILE: TeamTypes.h
+PATH: Source/PapugiGame/Core/TeamTypes.h
+================================================================================
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GenericTeamAgentInterface.h"
+#include "TeamTypes.generated.h"
+
+UENUM(BlueprintType)
+enum class ETeam : uint8
+{
+	Players = 0,
+	Enemies = 1,
+	Neutral = 255
+};
+
+namespace TeamUtils
+{
+	inline FGenericTeamId ToGenericTeamId(ETeam Team)
+	{
+		return FGenericTeamId(static_cast<uint8>(Team));
+	}
+
+	inline ETeam FromGenericTeamId(const FGenericTeamId& TeamId)
+	{
+		return static_cast<ETeam>(TeamId.GetId());
+	}
+}
+
+================================================================================
+FILE: AmmoComponent.cpp
+PATH: Source/PapugiGame/Equipment/Components/AmmoComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#include "Equipment/Components/AmmoComponent.h"
+#include "Net/UnrealNetwork.h"
+
+UAmmoComponent::UAmmoComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+
+	SetIsReplicatedByDefault(true);
+}
+
+void UAmmoComponent::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (GetOwner() && GetOwner()->HasAuthority())
+	{
+		CurrentAmmo = MaxAmmo;
+	}
+}
+
+bool UAmmoComponent::TryConsumeAmmo(int32 Amount)
+{
+	if (Amount <= 0 || CurrentAmmo < Amount)
+	{
+		return false;
+	}
+
+	CurrentAmmo -= Amount;
+
+	if (IsWeaponLocallyControlled())
+	{
+		OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
+	}
+
+	return true;
+}
+
+void UAmmoComponent::OnRep_CurrentAmmo(int32 OldAmmo)
+{
+	if (CurrentAmmo != OldAmmo)
+	{
+		OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
+	}
+}
+
+void UAmmoComponent::ReloadAmmo()
+{
+	if (GetOwner()->HasAuthority())
+	{
+		CurrentAmmo = MaxAmmo;
+
+		if (IsWeaponLocallyControlled())
+		{
+			OnAmmoChanged.Broadcast(CurrentAmmo, MaxAmmo);
+		}
+	}
+}
+
+void UAmmoComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME_CONDITION(UAmmoComponent, CurrentAmmo, COND_OwnerOnly);
+}
+
+bool UAmmoComponent::IsWeaponLocallyControlled()
+{
+	if (AActor* WeaponActor = GetOwner())
+	{
+		if (APawn* OwningPawn = Cast<APawn>(WeaponActor->GetInstigator()))
+		{
+			return OwningPawn->IsLocallyControlled();
+		}
+	}
+	return false;
+}
+
+================================================================================
+FILE: AmmoComponent.h
+PATH: Source/PapugiGame/Equipment/Components/AmmoComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "AmmoComponent.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnAmmoChanged, int32, CurrentAmmo, int32, MaxAmmo);
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UAmmoComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:	
+	UAmmoComponent();
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Ammo")
+	int32 MaxAmmo = 30;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Ammo", ReplicatedUsing = OnRep_CurrentAmmo)
+	int32 CurrentAmmo;
+
+	UPROPERTY(BlueprintAssignable, Category = "Coop|Ammo")
+	FOnAmmoChanged OnAmmoChanged;
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Ammo")
+	bool TryConsumeAmmo(int32 Amount);
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Ammo")
+	void OnRep_CurrentAmmo(int32 OldAmmo);
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Ammo")
+	void ReloadAmmo();
+
+protected:
+	virtual void BeginPlay() override;
+
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	bool IsWeaponLocallyControlled();
+			
+};
+
+================================================================================
+FILE: FirearmComponent.cpp
+PATH: Source/PapugiGame/Equipment/Components/FirearmComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Equipment/Components/FirearmComponent.h"
+#include "Animation/AnimMontage.h"
+#include "Net/UnrealNetwork.h"
+
+UFirearmComponent::UFirearmComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+	SetIsReplicatedByDefault(true);
+
+	SupportedFireModes.Add(EFireMode::Single);
+}
+
+
+void UFirearmComponent::Server_SwitchFireMode_Implementation()
+{
+	if (SupportedFireModes.Num() <= 1)
+	{
+		return;
+	}
+
+	int32 CurrentIndex = SupportedFireModes.Find(CurrentFireMode);
+	int32 NextIndex = (CurrentIndex + 1) % SupportedFireModes.Num();
+
+	CurrentFireMode = SupportedFireModes[NextIndex];
+}
+
+void UFirearmComponent::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (GetOwner()->HasAuthority() && SupportedFireModes.Num() > 0)
+	{
+		CurrentFireMode = SupportedFireModes[0];
+	}
+}
+
+void UFirearmComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME(UFirearmComponent, CurrentFireMode);
+}
+
+================================================================================
+FILE: FirearmComponent.h
+PATH: Source/PapugiGame/Equipment/Components/FirearmComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "FirearmComponent.generated.h"
+
+class UAnimMontage;
+
+UENUM(BlueprintType)
+enum class EFireMode : uint8
+{
+	Single,
+	Burst,
+	Auto
+};
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UFirearmComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:
+	UFirearmComponent();
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
+	float BaseDamage = 10.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
+	float WeaponRange = 10000.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
+	int32 RoundsPerMinute = 600;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
+	int32 ShotsPerBurst = 3;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
+	TArray<EFireMode> SupportedFireModes;
+
+	UPROPERTY(Replicated, BlueprintReadOnly, Category = "Coop|Firearm")
+	EFireMode CurrentFireMode;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
+	UAnimMontage* ReloadMontage;
+
+	UFUNCTION(Server, Reliable, BlueprintCallable)
+	void Server_SwitchFireMode();
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+		
+};
+
+================================================================================
+FILE: MeleeComponent.cpp
+PATH: Source/PapugiGame/Equipment/Components/MeleeComponent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Equipment/Components/MeleeComponent.h"
+#include "Animation/AnimMontage.h"
+
+UMeleeComponent::UMeleeComponent()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+}
+
+================================================================================
+FILE: MeleeComponent.h
+PATH: Source/PapugiGame/Equipment/Components/MeleeComponent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "MeleeComponent.generated.h"
+
+class UAnimMontage;
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class PAPUGIGAME_API UMeleeComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:	
+	UMeleeComponent();
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
+	float BaseDamage = 25.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
+	float TraceDistance = 150.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
+	float TraceRadius = 30.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
+	UAnimMontage* MeleeAttackMontage;
+
+
+		
+};
+
+================================================================================
+FILE: BaseEquipment.cpp
+PATH: Source/PapugiGame/Equipment/Core/BaseEquipment.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Equipment/Core/BaseEquipment.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "AbilitySystemComponent.h"
+#include "Components/BoxComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "GameplayEffect.h"
+#include "GameplayAbilitySpec.h"
+#include "Net/UnrealNetwork.h"
+
+ABaseEquipment::ABaseEquipment()
+{
+	PrimaryActorTick.bCanEverTick = false;
+	bReplicates = true;
+	SetReplicateMovement(true);
+
+	EquipmentMesh = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("EquipmentMesh"));
+	RootComponent = EquipmentMesh;
+
+	EquipmentMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	EquipmentMesh->SetCollisionResponseToAllChannels(ECR_Ignore);
+	EquipmentMesh->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Block);
+	EquipmentMesh->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block);
+	EquipmentMesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
+	EquipmentMesh->SetSimulatePhysics(true);
+
+	CollisionComponent = CreateDefaultSubobject<UBoxComponent>(TEXT("CollisionComponent"));
+	CollisionComponent->SetupAttachment(RootComponent);
+	CollisionComponent->SetBoxExtent(FVector(30.f, 10.f, 10.f));
+
+	CollisionComponent->SetSimulatePhysics(false);
+	CollisionComponent->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+	CollisionComponent->SetCollisionResponseToAllChannels(ECR_Ignore);
+	CollisionComponent->SetCollisionResponseToChannel(ECC_Pawn, ECR_Overlap);
+
+	AttachmentSocketName = FName("RightHandSocket");
+}
+
+void ABaseEquipment::Interact_Implementation(AActor* InstigatorActor)
+{
+	if (!InstigatorActor)
+	{
+		return;
+	}
+
+	UEquipmentComponent* EquipComp = InstigatorActor->FindComponentByClass<UEquipmentComponent>();
+
+	if (EquipComp)
+	{
+		EquipComp->EquipItem(this);
+	}
+}
+
+USkeletalMeshComponent* ABaseEquipment::GetEquipmentMesh() const
+{
+	return EquipmentMesh;
+}
+
+void ABaseEquipment::EquipItem(UAbilitySystemComponent* TargetASC, USkeletalMeshComponent* TargetMesh)
+{
+	if (!TargetMesh) return;
+
+	if (HasAuthority() && TargetASC)
+	{
+		AActor* AvatarActor = TargetASC->GetAvatarActor();
+		SetOwner(AvatarActor);
+		SetInstigator(Cast<APawn>(AvatarActor));
+	}
+
+	EquipmentMesh->SetSimulatePhysics(false);
+	EquipmentMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+
+	AttachToComponent(TargetMesh, FAttachmentTransformRules::SnapToTargetNotIncludingScale, AttachmentSocketName);
+
+	if (HasAuthority() && TargetASC)
+	{
+		AddGrantedAbilities(TargetASC);
+		AddGrantedEffects(TargetASC);
+	}
+}
+
+void ABaseEquipment::UnequipItem(UAbilitySystemComponent* TargetASC)
+{
+	if (HasAuthority())
+	{
+		if (TargetASC)
+		{
+			RemoveGrantedAbilities(TargetASC);
+			RemoveGrantedEffects(TargetASC);
+		}
+
+		SetOwner(nullptr);
+		SetInstigator(nullptr);
+	}
+
+	DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
+
+	EquipmentMesh->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	EquipmentMesh->SetSimulatePhysics(true);
+}
+
+void ABaseEquipment::AddGrantedAbilities(UAbilitySystemComponent* TargetASC)
+{
+	for (TSubclassOf<UGameplayAbility> AbilityClass : GrantedAbilities)
+	{
+		if (AbilityClass)
+		{
+			FGameplayAbilitySpec AbilitySpec(AbilityClass, 1, INDEX_NONE, this);
+
+			FGameplayAbilitySpecHandle Handle = TargetASC->GiveAbility(AbilitySpec);
+
+			GrantedAbilityHandles.Add(Handle);
+		}
+	}
+}
+
+void ABaseEquipment::AddGrantedEffects(UAbilitySystemComponent* TargetASC)
+{
+	for (TSubclassOf<UGameplayEffect> EffectClass : GrantedEffects)
+	{
+		if (EffectClass)
+		{
+			FGameplayEffectContextHandle ContextHandle = TargetASC->MakeEffectContext();
+			ContextHandle.AddInstigator(this, this);
+
+			FGameplayEffectSpecHandle SpecHandle = TargetASC->MakeOutgoingSpec(EffectClass, 1.0f, ContextHandle);
+
+			if (SpecHandle.IsValid())
+			{
+				FActiveGameplayEffectHandle ActiveHandle = TargetASC->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
+
+				GrantedEffectHandles.Add(ActiveHandle);
+			}
+		}
+	}
+}
+
+void ABaseEquipment::RemoveGrantedAbilities(UAbilitySystemComponent* TargetASC)
+{
+	for (const FGameplayAbilitySpecHandle& AbilityHandle : GrantedAbilityHandles)
+	{
+		if (AbilityHandle.IsValid())
+		{
+			TargetASC->CancelAbilityHandle(AbilityHandle);
+			TargetASC->ClearAbility(AbilityHandle);
+		}
+	}
+
+	GrantedAbilityHandles.Empty();
+}
+
+void ABaseEquipment::RemoveGrantedEffects(UAbilitySystemComponent* TargetASC)
+{
+	for (const FActiveGameplayEffectHandle& EffectHandle : GrantedEffectHandles)
+	{
+		if (EffectHandle.IsValid())
+		{
+			TargetASC->RemoveActiveGameplayEffect(EffectHandle);
+		}
+	}
+
+	GrantedEffectHandles.Empty();
+}
+
+================================================================================
+FILE: BaseEquipment.h
+PATH: Source/PapugiGame/Equipment/Core/BaseEquipment.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "GameplayAbilitySpecHandle.h"
+#include "ActiveGameplayEffectHandle.h"
+#include "Interfaces/Interactable.h"
+#include "BaseEquipment.generated.h"
+
+class UBoxComponent;
+class USkeletalMeshComponent;
+class UAbilitySystemComponent;
+class UGameplayAbility;
+class UGameplayEffect;
+
+UCLASS()
+class PAPUGIGAME_API ABaseEquipment : public AActor, public IInteractable
+{
+	GENERATED_BODY()
+	
+public:
+	ABaseEquipment();
+
+	virtual void EquipItem(UAbilitySystemComponent* TargetASC, USkeletalMeshComponent* TargetMesh);
+	virtual void UnequipItem(UAbilitySystemComponent* TargetASC);
+
+	virtual void Interact_Implementation(AActor* InstigatorActor) override;
+
+	UFUNCTION(BlueprintPure, Category = "Coop|Equipment")
+	USkeletalMeshComponent* GetEquipmentMesh() const;
+
+protected:
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Equipment")
+	TObjectPtr<UBoxComponent> CollisionComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Equipment")
+	TObjectPtr<USkeletalMeshComponent> EquipmentMesh;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|Equipment")
+	FName AttachmentSocketName;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|GAS")
+	TArray<TSubclassOf<UGameplayAbility>> GrantedAbilities;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|GAS")
+	TArray<TSubclassOf<UGameplayEffect>> GrantedEffects;
+
+	TArray<FGameplayAbilitySpecHandle> GrantedAbilityHandles;
+	TArray<FActiveGameplayEffectHandle> GrantedEffectHandles;
+
+	void AddGrantedAbilities(UAbilitySystemComponent* TargetASC);
+	void AddGrantedEffects(UAbilitySystemComponent* TargetASC);
+	void RemoveGrantedAbilities(UAbilitySystemComponent* TargetASC);
+	void RemoveGrantedEffects(UAbilitySystemComponent* TargetASC);
+};
+
+================================================================================
+FILE: GA_MeleeAttack.cpp
+PATH: Source/PapugiGame/GAS/Abilities/Melee/GA_MeleeAttack.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Abilities/Melee/GA_MeleeAttack.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "Equipment/Components/MeleeComponent.h"
+#include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
+#include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
+#include "AbilitySystemComponent.h"
+#include "AbilitySystemGlobals.h"
+#include "Kismet/KismetSystemLibrary.h"
+
+UGA_MeleeAttack::UGA_MeleeAttack()
+{
+	InstancingPolicy = EGameplayAbilityInstancingPolicy::InstancedPerActor;
+
+	NetExecutionPolicy = EGameplayAbilityNetExecutionPolicy::LocalPredicted;
+}
+
+bool UGA_MeleeAttack::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const
+{
+	if (!Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags))
+	{
+		return false;
+	}
+
+	UMeleeComponent* MeleeComp = GetMeleeComponent();
+	if (!MeleeComp || !MeleeComp->MeleeAttackMontage)
+	{
+		return false;
+	}
+
+	return true;
+}
+
+void UGA_MeleeAttack::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData)
+{
+	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	UMeleeComponent* MeleeComp = GetMeleeComponent();
+	if (!MeleeComp || !MeleeComp->MeleeAttackMontage)
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	HitTargets.Empty();	
+	ComboIndex = 1;
+	bComboSaved = false;
+
+	UAbilityTask_PlayMontageAndWait* MontageTask = UAbilityTask_PlayMontageAndWait::CreatePlayMontageAndWaitProxy(this, FName("Attack1"), MeleeComp->MeleeAttackMontage, 1.0f);
+	MontageTask->OnCompleted.AddDynamic(this, &UGA_MeleeAttack::OnMontageCompleted);
+	MontageTask->OnInterrupted.AddDynamic(this, &UGA_MeleeAttack::OnMontageCancelled);
+	MontageTask->OnCancelled.AddDynamic(this, &UGA_MeleeAttack::OnMontageCancelled);
+	MontageTask->ReadyForActivation();
+
+	const FGameplayTag MeleeAttackTag = FGameplayTag::RequestGameplayTag(FName("Event.Melee.HitWindow"));
+	UAbilityTask_WaitGameplayEvent* EventTask = UAbilityTask_WaitGameplayEvent::WaitGameplayEvent(this, MeleeAttackTag);
+	EventTask->EventReceived.AddDynamic(this, &UGA_MeleeAttack::OnHitEventReceived);
+	EventTask->ReadyForActivation();
+
+	const FGameplayTag ComboTag = FGameplayTag::RequestGameplayTag(FName("Event.Melee.ComboWindow"));
+	UAbilityTask_WaitGameplayEvent* ComboEventTask = UAbilityTask_WaitGameplayEvent::WaitGameplayEvent(this, ComboTag);
+	ComboEventTask->EventReceived.AddDynamic(this, &UGA_MeleeAttack::OnComboWindowReceived);
+	ComboEventTask->ReadyForActivation();
+}
+
+void UGA_MeleeAttack::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
+{
+	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
+}
+
+void UGA_MeleeAttack::InputPressed(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo)
+{
+	Super::InputPressed(Handle, ActorInfo, ActivationInfo);
+
+	bComboSaved = true;
+}
+
+void UGA_MeleeAttack::OnComboWindowReceived(FGameplayEventData EventData)
+{
+	UMeleeComponent* MeleeComp = GetMeleeComponent();
+	if (!MeleeComp)
+	{
+		return;
+	}
+
+	int32 TotalSections = MeleeComp->MeleeAttackMontage->CompositeSections.Num();
+
+	if (bComboSaved && ComboIndex < TotalSections)
+	{
+		bComboSaved = false;
+
+		FName CurrentSection = FName(*FString::Printf(TEXT("Attack%d"), ComboIndex));
+
+		ComboIndex++;
+
+		FName NextSection = FName(*FString::Printf(TEXT("Attack%d"), ComboIndex));
+		MontageSetNextSectionName(CurrentSection, NextSection);
+
+		HitTargets.Empty();
+	}
+}
+
+UMeleeComponent* UGA_MeleeAttack::GetMeleeComponent() const
+{
+	if (ABaseEquipment* BaseEquip = GetEquippedItem())
+	{
+		return BaseEquip->FindComponentByClass<UMeleeComponent>();
+	}
+
+	if (CurrentActorInfo && CurrentActorInfo->AvatarActor.IsValid())
+	{
+		return CurrentActorInfo->AvatarActor->FindComponentByClass<UMeleeComponent>();
+	}
+
+	return nullptr;
+}
+
+void UGA_MeleeAttack::OnMontageCompleted()
+{
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+}
+
+void UGA_MeleeAttack::OnMontageCancelled()
+{
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
+}
+
+void UGA_MeleeAttack::OnHitEventReceived(FGameplayEventData EventData)
+{
+	ProcessHit();
+}
+
+ABaseEquipment* UGA_MeleeAttack::GetEquippedItem() const
+{
+	if (!CurrentActorInfo || !CurrentActorInfo->AvatarActor.IsValid())
+	{
+		return nullptr;
+	}
+
+	AActor* Avatar = CurrentActorInfo->AvatarActor.Get();
+	if (UEquipmentComponent* EquipComp = Avatar->FindComponentByClass<UEquipmentComponent>())
+	{
+		return EquipComp->GetCurrentItem();
+	}
+
+	return nullptr;
+}
+
+void UGA_MeleeAttack::ProcessHit()
+{
+	if (!CurrentActorInfo)
+	{
+		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+		return;
+	}
+
+	APawn* Pawn = Cast<APawn>(CurrentActorInfo->AvatarActor.Get());
+	UMeleeComponent* MeleeComp = GetMeleeComponent();
+	UWorld* World = GetWorld();
+
+	if (!Pawn || !MeleeComp || !World)
+	{
+		EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+		return;
+	}
+
+	FVector StartTrace;
+	FRotator ViewRotation;
+	Pawn->GetActorEyesViewPoint(StartTrace, ViewRotation);
+
+	const FVector EndTrace = StartTrace + (ViewRotation.Vector() * MeleeComp->TraceDistance);
+
+	TArray<FHitResult> HitResults;
+	const FCollisionShape Sphere = FCollisionShape::MakeSphere(MeleeComp->TraceRadius);
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(MeleeTrace), false, Pawn);
+
+	const bool bHit = World->SweepMultiByChannel(
+		HitResults,
+		StartTrace,
+		EndTrace,
+		FQuat::Identity,
+		ECC_Visibility,
+		Sphere,
+		TraceParams
+	);
+
+#if WITH_EDITOR
+	UKismetSystemLibrary::DrawDebugSphere(World, EndTrace, MeleeComp->TraceRadius, 12, FLinearColor::Red, 1.0f, 1.0f);
+#endif
+
+	if (bHit && HasAuthority(&CurrentActivationInfo))
+	{
+		UAbilitySystemComponent* SourceASC = CurrentActorInfo->AbilitySystemComponent.Get();
+		AActor* EffectCauser = GetEquippedItem() ? static_cast<AActor*>(GetEquippedItem()) : static_cast<AActor*>(Pawn);
+
+		for (const FHitResult& Hit : HitResults)
+		{
+			AActor* TargetActor = Hit.GetActor();
+			if (!TargetActor || TargetActor == Pawn || HitTargets.Contains(TargetActor))
+			{
+				continue;
+			}
+
+			UAbilitySystemComponent* TargetASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(TargetActor);
+			if (SourceASC && TargetASC && MeleeEffectClass)
+			{
+				FGameplayEffectContextHandle EffectHandle = SourceASC->MakeEffectContext();
+				EffectHandle.AddInstigator(Pawn, EffectCauser);
+				EffectHandle.AddHitResult(Hit);
+
+				FGameplayEffectSpecHandle EffectSpec = SourceASC->MakeOutgoingSpec(MeleeEffectClass, 1.0f, EffectHandle);
+				if (EffectSpec.IsValid())
+				{
+					const FGameplayTag DamageTag = FGameplayTag::RequestGameplayTag(FName("Data.Damage"));
+					EffectSpec.Data.Get()->SetSetByCallerMagnitude(DamageTag, MeleeComp->BaseDamage);
+					SourceASC->ApplyGameplayEffectSpecToTarget(*EffectSpec.Data.Get(), TargetASC);
+				}
+
+				HitTargets.Add(TargetActor);
+			}
+		}
+	}
+}
+
+================================================================================
+FILE: GA_MeleeAttack.h
+PATH: Source/PapugiGame/GAS/Abilities/Melee/GA_MeleeAttack.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+	#pragma once
+
+	#include "CoreMinimal.h"
+	#include "Abilities/GameplayAbility.h"
+	#include "GameplayEffect.h"
+	#include "GA_MeleeAttack.generated.h"
+
+	class ABaseEquipment;
+	class UMeleeComponent;
+
+	UCLASS()
+	class PAPUGIGAME_API UGA_MeleeAttack : public UGameplayAbility
+	{
+		GENERATED_BODY()
+
+	public:
+		UGA_MeleeAttack();
+
+	protected:
+		virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const override;
+		virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+		virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
+	
+		virtual void InputPressed(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo) override;
+
+		UFUNCTION()
+		void OnComboWindowReceived(FGameplayEventData EventData);
+
+		UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee")
+		TSubclassOf<UGameplayEffect> MeleeEffectClass;
+
+		UFUNCTION(BlueprintCallable, Category = "Coop|Melee")
+		UMeleeComponent* GetMeleeComponent() const;
+
+		UFUNCTION()
+		void OnMontageCompleted();
+
+		UFUNCTION()
+		void OnMontageCancelled();
+
+		UFUNCTION()
+		void OnHitEventReceived(FGameplayEventData EventData);
+
+	private:
+		ABaseEquipment* GetEquippedItem() const;
+
+		TSet<AActor*> HitTargets;
+
+		void ProcessHit();
+
+		int32 ComboIndex = 1;
+		bool bComboSaved = false;
+	};
+
+================================================================================
+FILE: GA_CustomMovement.cpp
+PATH: Source/PapugiGame/GAS/Abilities/Movement/GA_CustomMovement.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Abilities/Movement/GA_CustomMovement.h"
+#include "GameFramework/Character.h"
+#include "AbilitySystemComponent.h"
+
+UGA_CustomMovement::UGA_CustomMovement()
+{
+    InstancingPolicy = EGameplayAbilityInstancingPolicy::InstancedPerActor;
+
+    NetExecutionPolicy = EGameplayAbilityNetExecutionPolicy::LocalPredicted;
+}
+
+void UGA_CustomMovement::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData)
+{
+    Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
+
+    PreExecuteAbility(Handle, ActorInfo, ActivationInfo);
+
+    if (ACharacter* Character = Cast<ACharacter>(ActorInfo->AvatarActor.Get()))
+    {
+        ExecuteGameplayCue(Character, ActorInfo);
+
+        CustomMovementActivation(Character, ActivationInfo);
+    }
+}
+
+void UGA_CustomMovement::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
+{
+    if (ACharacter* Character = Cast<ACharacter>(ActorInfo->AvatarActor.Get()))
+    {
+        CustomMovementActivation(Character, ActivationInfo, true);
+    }
+
+    Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
+}
+
+bool UGA_CustomMovement::PreExecuteAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo)
+{
+    if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+    {
+        EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+        return false;
+    }
+
+    return true;
+}
+
+void UGA_CustomMovement::ExecuteGameplayCue(ACharacter* Character, const FGameplayAbilityActorInfo* ActorInfo)
+{
+    if (UAbilitySystemComponent* ASC = ActorInfo->AbilitySystemComponent.Get())
+    {
+        if (MovementCueTag.IsValid())
+        {
+            FGameplayCueParameters CueParameters;
+            CueParameters.Instigator = Character;
+
+            ASC->ExecuteGameplayCue(MovementCueTag, CueParameters);
+        }
+    }
+}
+
+void UGA_CustomMovement::CustomMovementActivation(ACharacter* Character, const FGameplayAbilityActivationInfo ActivationInfo, bool IsEndAbility)
+{
+    if (Character->IsLocallyControlled() || HasAuthority(&ActivationInfo))
+    {
+        if (UCoop_CharacterMovementComponent* MovementComponent = Cast<UCoop_CharacterMovementComponent>(Character->GetCharacterMovement()))
+        {
+            EMovementAction MovementAction =  !IsEndAbility ? MovementActionToTrigger : EMovementAction::None;
+            
+            MovementComponent->SetCustomMovementAction(MovementAction);
+        }
+    }
+}
+
+================================================================================
+FILE: GA_CustomMovement.h
+PATH: Source/PapugiGame/GAS/Abilities/Movement/GA_CustomMovement.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Abilities/GameplayAbility.h"
+#include "Components/Movement/Coop_CharacterMovementComponent.h"
+#include "GA_CustomMovement.generated.h"
+
+UCLASS()
+class PAPUGIGAME_API UGA_CustomMovement : public UGameplayAbility
+{
+	GENERATED_BODY()
+	
+public:
+	UGA_CustomMovement();
+
+	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
+
+protected:
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|Movement Settings")
+	EMovementAction MovementActionToTrigger;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Coop|Movement Settings")
+	FGameplayTag MovementCueTag;
+
+private:
+	bool PreExecuteAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo);
+	void ExecuteGameplayCue(ACharacter* Character, const FGameplayAbilityActorInfo* ActorInfo);
+	void CustomMovementActivation(ACharacter* Character, const FGameplayAbilityActivationInfo ActivationInfo, bool IsEndAbility = false);
+};
+
+================================================================================
+FILE: GA_Reload.cpp
+PATH: Source/PapugiGame/GAS/Abilities/Weapon/GA_Reload.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Abilities/Weapon/GA_Reload.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Equipment/Components/AmmoComponent.h"
+#include "Equipment/Components/FirearmComponent.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "Abilities/Tasks/AbilityTask_PlayMontageAndWait.h"
+#include "Abilities/Tasks/AbilityTask_WaitGameplayEvent.h"
+#include "AbilitySystemComponent.h"
+
+UGA_Reload::UGA_Reload()
+{
+	InstancingPolicy = EGameplayAbilityInstancingPolicy::InstancedPerActor;
+
+	NetExecutionPolicy = EGameplayAbilityNetExecutionPolicy::LocalPredicted;
+}
+
+bool UGA_Reload::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const
+{
+	if (!Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags))
+	{
+		return false;
+	}
+
+	const UAmmoComponent* AmmoComp = GetWeaponAmmoComponent();
+	if (!AmmoComp || AmmoComp->CurrentAmmo >= AmmoComp->MaxAmmo)
+	{
+		return false;
+	}
+
+	return true;
+}
+
+void UGA_Reload::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData)
+{
+	if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	UFirearmComponent* FirearmComp = GetFirearmComponent();
+	if (!FirearmComp || !FirearmComp->ReloadMontage)
+	{
+		EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+	}
+
+	UAbilityTask_PlayMontageAndWait* MontageTask = UAbilityTask_PlayMontageAndWait::CreatePlayMontageAndWaitProxy(this, NAME_None, FirearmComp->ReloadMontage, 1.0f);
+	MontageTask->OnCompleted.AddDynamic(this, &UGA_Reload::OnMontageCompleted);
+	MontageTask->OnCancelled.AddDynamic(this, &UGA_Reload::OnMontageCancelled);
+	MontageTask->OnInterrupted.AddDynamic(this, &UGA_Reload::OnMontageCancelled);
+	MontageTask->ReadyForActivation();
+
+	FGameplayTag ReloadTag = FGameplayTag::RequestGameplayTag(FName("Event.Weapon.ReloadAmmo"));
+
+	UAbilityTask_WaitGameplayEvent* EventTask = UAbilityTask_WaitGameplayEvent::WaitGameplayEvent(this, ReloadTag);
+	EventTask->EventReceived.AddDynamic(this, &UGA_Reload::OnReloadEventReceived);
+	EventTask->ReadyForActivation();
+}
+
+UAmmoComponent* UGA_Reload::GetWeaponAmmoComponent() const
+{
+	ABaseEquipment* BaseEquip = GetEquippedItem();
+	return (BaseEquip) ? BaseEquip->FindComponentByClass<UAmmoComponent>() : nullptr;
+}
+
+UFirearmComponent* UGA_Reload::GetFirearmComponent() const
+{
+	ABaseEquipment* BaseEquip = GetEquippedItem();
+	return (BaseEquip) ? BaseEquip->FindComponentByClass<UFirearmComponent>() : nullptr;
+}
+
+void UGA_Reload::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
+{
+	Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
+}
+
+void UGA_Reload::OnMontageCompleted()
+{
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+}
+
+void UGA_Reload::OnMontageCancelled()
+{
+	EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, true);
+}
+
+void UGA_Reload::OnReloadEventReceived(FGameplayEventData EventData)
+{
+	if (UAmmoComponent* AmmoComp = GetWeaponAmmoComponent())
+	{
+		AmmoComp->ReloadAmmo();
+	}
+}
+
+ABaseEquipment* UGA_Reload::GetEquippedItem() const
+{
+	if (!CurrentActorInfo || !CurrentActorInfo->AvatarActor.IsValid())
+	{
+		return nullptr;
+	}
+
+	AActor* Avatar = CurrentActorInfo->AvatarActor.Get();
+
+	if (UEquipmentComponent* EquipComp = Avatar->FindComponentByClass<UEquipmentComponent>())
+	{
+		return EquipComp->GetCurrentItem();
+	}
+
+	return nullptr;
+}
+
+================================================================================
+FILE: GA_Reload.h
+PATH: Source/PapugiGame/GAS/Abilities/Weapon/GA_Reload.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Abilities/GameplayAbility.h"
+#include "GA_Reload.generated.h"
+
+class UAmmoComponent;
+class UGameplayEffect;
+class ABaseEquipment;
+
+UCLASS()
+class PAPUGIGAME_API UGA_Reload : public UGameplayAbility
+{
+	GENERATED_BODY()
+	
+public:
+	UGA_Reload();
+
+protected:
+	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const override;
+	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Reload")
+	TSubclassOf<UGameplayEffect> ReloadEffectClass;
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Reload")
+	UFirearmComponent* GetFirearmComponent() const;
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Reload")
+	UAmmoComponent* GetWeaponAmmoComponent() const;
+
+	UFUNCTION()
+	void OnMontageCompleted();
+
+	UFUNCTION()
+	void OnMontageCancelled();
+
+	UFUNCTION()
+	void OnReloadEventReceived(FGameplayEventData EventData);
+
+private:
+	ABaseEquipment* GetEquippedItem() const;
+};
+
+================================================================================
+FILE: GA_WeaponFire.cpp
+PATH: Source/PapugiGame/GAS/Abilities/Weapon/GA_WeaponFire.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Abilities/Weapon/GA_WeaponFire.h"
+#include "Equipment/Components/AmmoComponent.h"
+#include "GameplayEffect.h"
+#include "Equipment/Components/FirearmComponent.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "AbilitySystemComponent.h"
+#include "AbilitySystemGlobals.h"
+
+
+UGA_WeaponFire::UGA_WeaponFire()
+{
+    InstancingPolicy = EGameplayAbilityInstancingPolicy::InstancedPerActor;
+
+    NetExecutionPolicy = EGameplayAbilityNetExecutionPolicy::LocalPredicted;
+
+    AmmoCost = 1;
+    LastFireTime = 0.0f;
+    CurrentBurstShotsFired = 0;
+}
+
+bool UGA_WeaponFire::CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const
+{
+    if (!Super::CanActivateAbility(Handle, ActorInfo, SourceTags, TargetTags, OptionalRelevantTags))
+    {
+        return false;
+    }
+
+    UFirearmComponent* FirearmComp = GetFirearmComponent();
+    if (!FirearmComp)
+    {
+        return false;
+    }
+
+    if (const UAmmoComponent* AmmoComp = GetWeaponAmmoComponent())
+    {
+        if (AmmoComp->CurrentAmmo < AmmoCost)
+        {
+            return false;
+        }
+    }
+
+    return CanShotAfterLastFire(GetFireRate());
+}
+
+void UGA_WeaponFire::ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData)
+{
+    if (!CommitAbility(Handle, ActorInfo, ActivationInfo))
+    {
+        EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
+		return;
+    }
+
+    UFirearmComponent* FirearmComp = GetFirearmComponent();
+    if (!FirearmComp)
+    {
+        return;
+    }
+
+    CurrentBurstShotsFired = 0;
+
+    OnFireTick();
+
+    if (!IsActive())
+    {
+        return;
+    }
+
+    if (FirearmComp->CurrentFireMode == EFireMode::Single)
+    {
+        EndAbility(Handle, ActorInfo, ActivationInfo, true, false);
+        return;
+    }
+
+    SetAutoFireTimer(GetFireRate());
+}
+
+void UGA_WeaponFire::EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled)
+{
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().ClearTimer(FireTimerHandle);
+    }
+
+    Super::EndAbility(Handle, ActorInfo, ActivationInfo, bReplicateEndAbility, bWasCancelled);
+}
+
+void UGA_WeaponFire::InputReleased(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo)
+{
+    Super::InputReleased(Handle, ActorInfo, ActivationInfo);   
+
+    UFirearmComponent* FirearmComponent = GetFirearmComponent();
+
+    if (FirearmComponent && FirearmComponent->CurrentFireMode == EFireMode::Auto)
+    {
+        EndAbility(Handle, ActorInfo, ActivationInfo, true, false);
+    }
+}
+
+UAmmoComponent* UGA_WeaponFire::GetWeaponAmmoComponent() const
+{
+    ABaseEquipment* CurrentItem = GetEquippedItem();
+   
+    return (CurrentItem) ? CurrentItem->FindComponentByClass<UAmmoComponent>() : nullptr;
+}
+
+UFirearmComponent* UGA_WeaponFire::GetFirearmComponent() const
+{
+    ABaseEquipment* CurrentItem = GetEquippedItem();
+
+    return (CurrentItem) ? CurrentItem->FindComponentByClass<UFirearmComponent>() : nullptr;
+}
+
+bool UGA_WeaponFire::PerformHitTrace(FHitResult& OutHitResult, float InWeaponRange) const
+{
+    if (!CurrentActorInfo || !CurrentActorInfo->AvatarActor.IsValid())
+    {
+        return false;
+    }
+
+    APawn* Pawn = Cast<APawn>(CurrentActorInfo->AvatarActor.Get());
+
+    UWorld* World = GetWorld();
+    if (!Pawn || !World)
+    {
+        return false;
+    }
+
+    FVector TraceStart;
+    FRotator ViewRotation;
+    Pawn->GetActorEyesViewPoint(TraceStart, ViewRotation);
+
+    const FVector TraceEnd = TraceStart + (ViewRotation.Vector() * InWeaponRange);
+
+    FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(WeaponFireTrace), true, Pawn);
+    TraceParams.bReturnPhysicalMaterial = true;
+
+    const bool bHit = World->LineTraceSingleByChannel(
+        OutHitResult,
+        TraceStart,
+        TraceEnd,
+        ECC_Visibility,
+        TraceParams
+    );
+
+#if WITH_EDITOR
+    UKismetSystemLibrary::DrawDebugLine(World, TraceStart, bHit ? OutHitResult.ImpactPoint : TraceEnd, FLinearColor::Red, 2.0f, 1.0f);
+#endif
+
+    return bHit;
+}
+
+void UGA_WeaponFire::ApplyDamageToTarget(const FHitResult& HitResult, float BaseDamage) const
+{
+    AActor* TargetActor = HitResult.GetActor();
+    if (!TargetActor || !DamageEffectClass || !CurrentActorInfo)
+    {
+        return;
+    }
+
+    UAbilitySystemComponent* SourceASC = CurrentActorInfo->AbilitySystemComponent.Get();
+    UAbilitySystemComponent* TargetASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(TargetActor);;
+
+    if (SourceASC && TargetASC)
+    {
+        AActor* Avatar = CurrentActorInfo->AvatarActor.Get();
+        AActor* EffectCauser = GetEquippedItem() ? static_cast<AActor*>(GetEquippedItem()) : Avatar;
+
+        FGameplayEffectContextHandle EffectContext = SourceASC->MakeEffectContext();
+        EffectContext.AddInstigator(Avatar, EffectCauser);
+        EffectContext.AddHitResult(HitResult);
+
+        FGameplayEffectSpecHandle SpecHandle = SourceASC->MakeOutgoingSpec(DamageEffectClass, 1.0f, EffectContext);
+        if (SpecHandle.IsValid())
+        {
+            const FGameplayTag DamageTag = FGameplayTag::RequestGameplayTag(FName("Data.Damage"));
+            SpecHandle.Data.Get()->SetSetByCallerMagnitude(DamageTag, BaseDamage);
+            SourceASC->ApplyGameplayEffectSpecToTarget(*SpecHandle.Data.Get(), TargetASC);
+        }
+    }
+}
+
+void UGA_WeaponFire::OnFireTick()
+{
+    UWorld* World = GetWorld();
+    UFirearmComponent* FirearmComponent = GetFirearmComponent();
+    if (!World || !FirearmComponent)
+    {
+        EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+        return;
+    }
+
+    if (UAmmoComponent* AmmoComponent = GetWeaponAmmoComponent())
+    {
+        if (!AmmoComponent->TryConsumeAmmo(AmmoCost))
+        {
+            EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+            return;
+        }
+    }
+
+    LastFireTime = World->GetTimeSeconds();
+
+    ProcessHit(FirearmComponent);
+
+    if (FirearmComponent->CurrentFireMode == EFireMode::Burst)
+    {
+        HandleBurstLogic(FirearmComponent);
+    }
+}
+
+ABaseEquipment* UGA_WeaponFire::GetEquippedItem() const
+{
+    if (!CurrentActorInfo || !CurrentActorInfo->AvatarActor.IsValid())
+    {
+        return nullptr;
+    }
+
+    AActor* Avatar = CurrentActorInfo->AvatarActor.Get();
+    if (UEquipmentComponent* EquipComp = Avatar->FindComponentByClass<UEquipmentComponent>())
+    {
+        return EquipComp->GetCurrentItem();
+    }
+
+    return nullptr;
+}
+
+float UGA_WeaponFire::GetFireRate() const
+{
+    const UFirearmComponent* FirearmComp = GetFirearmComponent();
+    const int32 SafeRPM = FirearmComp ? FMath::Max(1, FirearmComp->RoundsPerMinute) : 600;
+    return 60.0f / static_cast<float>(SafeRPM);
+}
+
+bool UGA_WeaponFire::CanShotAfterLastFire(float FireRate) const
+{
+    const UWorld* World = GetWorld();
+    if (!World)
+    {
+        return false;
+    }
+
+    return (World->GetTimeSeconds() - LastFireTime) >= FireRate;
+}
+
+void UGA_WeaponFire::SetAutoFireTimer(float FireRate)
+{
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().SetTimer(
+            FireTimerHandle,
+            this,
+            &UGA_WeaponFire::OnFireTick,
+            FireRate,
+            true
+        );
+    }
+}
+
+void UGA_WeaponFire::HandleBurstLogic(UFirearmComponent* FirearmComponent)
+{
+    CurrentBurstShotsFired++;
+    if (CurrentBurstShotsFired >= FirearmComponent->ShotsPerBurst)
+    {
+        EndAbility(CurrentSpecHandle, CurrentActorInfo, CurrentActivationInfo, true, false);
+    }
+}
+
+void UGA_WeaponFire::ProcessHit(UFirearmComponent* FirearmComponent)
+{
+    FHitResult HitResult;
+    if (PerformHitTrace(HitResult, FirearmComponent->WeaponRange))
+    {
+        if (HitResult.GetActor() && HasAuthority(&CurrentActivationInfo))
+        {
+            ApplyDamageToTarget(HitResult, FirearmComponent->BaseDamage);
+        }
+    }
+}
+
+================================================================================
+FILE: GA_WeaponFire.h
+PATH: Source/PapugiGame/GAS/Abilities/Weapon/GA_WeaponFire.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Abilities/GameplayAbility.h"
+#include "GA_WeaponFire.generated.h"
+
+class UAmmoComponent;
+class UFirearmComponent;
+class UGameplayEffect;
+class ABaseEquipment;
+
+UCLASS()
+class PAPUGIGAME_API UGA_WeaponFire : public UGameplayAbility
+{
+	GENERATED_BODY()
+
+public:
+	UGA_WeaponFire();
+
+protected:
+	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const override;
+
+	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
+	virtual void InputReleased(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo) override;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Weapon")
+	int32 AmmoCost;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Weapon")
+	TSubclassOf<UGameplayEffect> DamageEffectClass;
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Weapon")
+	UAmmoComponent* GetWeaponAmmoComponent() const;
+
+	UFUNCTION(BlueprintCallable, Category = "Coop|Weapon")
+	UFirearmComponent* GetFirearmComponent() const;
+
+	bool PerformHitTrace(FHitResult& OutHitResult, float InWeaponRange) const;
+
+	void ApplyDamageToTarget(const FHitResult& HitResult, float BaseDamage) const;
+
+private:
+	FTimerHandle FireTimerHandle;
+
+	float LastFireTime;
+	int32 CurrentBurstShotsFired;
+
+	void OnFireTick();
+
+	ABaseEquipment* GetEquippedItem() const;
+	float GetFireRate() const;
+	bool CanShotAfterLastFire(float FireRate) const;
+
+	void SetAutoFireTimer(float FireRate);
+
+	void HandleBurstLogic(UFirearmComponent* FirearmComponent);
+	void ProcessHit(UFirearmComponent* FirearmComponent);
+
+};
+
+================================================================================
+FILE: HealthAttributeSet.cpp
+PATH: Source/PapugiGame/GAS/Attributes/HealthAttributeSet.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Attributes/HealthAttributeSet.h"
+#include "GameplayEffectExtension.h"
+#include "Net/UnrealNetwork.h"
+
+UHealthAttributeSet::UHealthAttributeSet()
+{
+	InitHealth(100.0f);
+	InitMaxHealth(100.0f);
+	InitArmor(0.0f);
+}
+
+void UHealthAttributeSet::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME_CONDITION_NOTIFY(UHealthAttributeSet, Health, COND_None, REPNOTIFY_Always);
+	DOREPLIFETIME_CONDITION_NOTIFY(UHealthAttributeSet, MaxHealth, COND_None, REPNOTIFY_Always);
+	DOREPLIFETIME_CONDITION_NOTIFY(UHealthAttributeSet, Armor, COND_None, REPNOTIFY_Always);
+}
+
+void UHealthAttributeSet::PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue)
+{
+	Super::PreAttributeChange(Attribute, NewValue);
+
+	if (Attribute == GetHealthAttribute())
+	{
+		NewValue = FMath::Clamp(NewValue, 0.0f, GetMaxHealth());
+	}
+}
+
+void UHealthAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallbackData& Data)
+{
+	Super::PostGameplayEffectExecute(Data);
+
+	if (Data.EvaluatedData.Attribute == GetHealthAttribute())
+	{
+		SetHealth(FMath::Clamp(GetHealth(), 0.0f, GetMaxHealth()));
+	}
+	else if (Data.EvaluatedData.Attribute == GetIncomingDamageAttribute())
+	{
+		HandleIncomingDamage(Data);
+	}
+}
+
+void UHealthAttributeSet::OnRep_Health(const FGameplayAttributeData& OldHealth)
+{
+	GAMEPLAYATTRIBUTE_REPNOTIFY(UHealthAttributeSet, Health, OldHealth);
+}
+
+void UHealthAttributeSet::OnRep_MaxHealth(const FGameplayAttributeData& OldMaxHealth)
+{
+	GAMEPLAYATTRIBUTE_REPNOTIFY(UHealthAttributeSet, MaxHealth, OldMaxHealth);
+}
+
+void UHealthAttributeSet::OnRep_Armor(const FGameplayAttributeData& OldArmor)
+{
+	GAMEPLAYATTRIBUTE_REPNOTIFY(UHealthAttributeSet, Armor, OldArmor);
+}
+
+void UHealthAttributeSet::HandleIncomingDamage(const FGameplayEffectModCallbackData& Data)
+{
+	const float LocalIncomingDamage = ConsumeIncomingDamage();
+	if (LocalIncomingDamage <= 0.0f || GetHealth() <= 0.0f)
+	{
+		return;
+	}
+
+	ApplyDamageToHealth(LocalIncomingDamage);
+	NotifyDamageTaken(Data, LocalIncomingDamage);
+}
+
+float UHealthAttributeSet::ConsumeIncomingDamage()
+{
+	const float LocalIncomingDamage = GetIncomingDamage();
+	SetIncomingDamage(0.0f);
+	return LocalIncomingDamage;
+}
+
+void UHealthAttributeSet::ApplyDamageToHealth(float DamageAmount)
+{
+	const float NewHealth = GetHealth() - DamageAmount;
+	SetHealth(FMath::Clamp(NewHealth, 0.0f, GetMaxHealth()));
+}
+
+void UHealthAttributeSet::NotifyDamageTaken(const FGameplayEffectModCallbackData& Data, float DamageAmount) const
+{
+	AActor* InstigatorActor = ResolveDamageInstigator(Data);
+	OnDamageTaken.Broadcast(InstigatorActor, DamageAmount);
+}
+
+AActor* UHealthAttributeSet::ResolveDamageInstigator(const FGameplayEffectModCallbackData& Data) const
+{
+	const FGameplayEffectContextHandle& Context = Data.EffectSpec.GetContext();
+
+	if (const UAbilitySystemComponent* SourceASC = Context.GetOriginalInstigatorAbilitySystemComponent())
+	{
+		if (AActor* AvatarActor = SourceASC->GetAvatarActor())
+		{
+			return AvatarActor;
+		}
+	}
+
+	return Context.GetEffectCauser();
+}
+
+================================================================================
+FILE: HealthAttributeSet.h
+PATH: Source/PapugiGame/GAS/Attributes/HealthAttributeSet.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "AttributeSet.h"
+#include "AbilitySystemComponent.h"
+#include "HealthAttributeSet.generated.h"
+
+#define ATTRIBUTE_ACCESSORS(ClassName, PropertyName) \
+		GAMEPLAYATTRIBUTE_PROPERTY_GETTER(ClassName, PropertyName) \
+		GAMEPLAYATTRIBUTE_VALUE_GETTER(PropertyName) \
+		GAMEPLAYATTRIBUTE_VALUE_SETTER(PropertyName) \
+		GAMEPLAYATTRIBUTE_VALUE_INITTER(PropertyName)
+
+DECLARE_MULTICAST_DELEGATE_TwoParams(FOnAttributeDamageTaken, AActor* /*InstigatorActor*/, float /*DamageAmount*/);
+
+UCLASS()
+class PAPUGIGAME_API UHealthAttributeSet : public UAttributeSet
+{
+	GENERATED_BODY()
+
+public:
+	UHealthAttributeSet();
+
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	virtual void PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue) override;
+	virtual void PostGameplayEffectExecute(const struct FGameplayEffectModCallbackData& Data) override;
+
+	mutable FOnAttributeDamageTaken OnDamageTaken;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes", ReplicatedUsing = OnRep_Health)
+	FGameplayAttributeData Health;
+	ATTRIBUTE_ACCESSORS(UHealthAttributeSet, Health)
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes", ReplicatedUsing = OnRep_MaxHealth)
+	FGameplayAttributeData MaxHealth;
+	ATTRIBUTE_ACCESSORS(UHealthAttributeSet, MaxHealth)
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes", ReplicatedUsing = OnRep_Armor)
+	FGameplayAttributeData Armor;
+	ATTRIBUTE_ACCESSORS(UHealthAttributeSet, Armor)
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes")
+	FGameplayAttributeData IncomingDamage;
+	ATTRIBUTE_ACCESSORS(UHealthAttributeSet, IncomingDamage)
+
+protected:
+
+	UFUNCTION()
+	void OnRep_Health(const FGameplayAttributeData& OldHealth);
+
+	UFUNCTION()
+	void OnRep_MaxHealth(const FGameplayAttributeData& OldMaxHealth);
+
+	UFUNCTION()
+	void OnRep_Armor(const FGameplayAttributeData& OldArmor);
+
+private:
+
+	void HandleIncomingDamage(const struct FGameplayEffectModCallbackData& Data);
+	float ConsumeIncomingDamage();
+	void ApplyDamageToHealth(float DamageAmount);
+	void NotifyDamageTaken(const struct FGameplayEffectModCallbackData& Data, float DamageAmount) const;
+	AActor* ResolveDamageInstigator(const struct FGameplayEffectModCallbackData& Data) const;
+	
+};
+
+================================================================================
+FILE: MovementAttributeSet.cpp
+PATH: Source/PapugiGame/GAS/Attributes/MovementAttributeSet.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#include "GAS/Attributes/MovementAttributeSet.h"
+#include "GameplayEffectExtension.h"
+#include "Net/UnrealNetwork.h"
+
+UMovementAttributeSet::UMovementAttributeSet()
+{
+	InitMoveSpeed(600.0f);
+	InitSpeedSprint(1200.0f);
+	InitMaxSpeedSprint(1200.0f);
+}
+
+void UMovementAttributeSet::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+
+	DOREPLIFETIME_CONDITION_NOTIFY(UMovementAttributeSet, MoveSpeed, COND_None, REPNOTIFY_Always);
+	DOREPLIFETIME_CONDITION_NOTIFY(UMovementAttributeSet, SpeedSprint, COND_None, REPNOTIFY_Always);
+	DOREPLIFETIME_CONDITION_NOTIFY(UMovementAttributeSet, MaxSpeedSprint, COND_None, REPNOTIFY_Always);
+}
+
+void UMovementAttributeSet::PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue)
+{
+	Super::PreAttributeChange(Attribute, NewValue);
+
+	if (Attribute == GetMoveSpeedAttribute())
+	{
+		NewValue = FMath::Max(NewValue, 0.0f);
+	}
+	else if (Attribute == GetSpeedSprintAttribute())
+	{
+		NewValue = FMath::Clamp(NewValue, 0.0f, GetMaxSpeedSprint());
+	}
+}
+
+void UMovementAttributeSet::PostGameplayEffectExecute(const FGameplayEffectModCallbackData& Data)
+{
+	Super::PostGameplayEffectExecute(Data);
+
+	if (Data.EvaluatedData.Attribute == GetMoveSpeedAttribute())
+	{
+		SetMoveSpeed(FMath::Max(GetMoveSpeed(), 0.0f));
+	}
+	else if (Data.EvaluatedData.Attribute == GetSpeedSprintAttribute())
+	{
+		SetSpeedSprint(FMath::Clamp(GetSpeedSprint(), 0.0f, GetMaxSpeedSprint()));
+	}
+}
+
+void UMovementAttributeSet::OnRep_SpeedSprint(const FGameplayAttributeData& OldSpeed)
+{
+	GAMEPLAYATTRIBUTE_REPNOTIFY(UMovementAttributeSet, SpeedSprint, OldSpeed);
+}
+
+void UMovementAttributeSet::OnRep_MaxSpeedSprint(const FGameplayAttributeData& MaxOldSpeed)
+{
+	GAMEPLAYATTRIBUTE_REPNOTIFY(UMovementAttributeSet, MaxSpeedSprint, MaxOldSpeed);
+}
+
+void UMovementAttributeSet::OnRep_MoveSpeed(const FGameplayAttributeData& OldMoveSpeed)
+{
+	GAMEPLAYATTRIBUTE_REPNOTIFY(UMovementAttributeSet, MoveSpeed, OldMoveSpeed);
+}
+
+================================================================================
+FILE: MovementAttributeSet.h
+PATH: Source/PapugiGame/GAS/Attributes/MovementAttributeSet.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "AttributeSet.h"
+#include "AbilitySystemComponent.h"
+#include "MovementAttributeSet.generated.h"
+
+#define ATTRIBUTE_ACCESSORS(ClassName, PropertyName) \
+		GAMEPLAYATTRIBUTE_PROPERTY_GETTER(ClassName, PropertyName) \
+		GAMEPLAYATTRIBUTE_VALUE_GETTER(PropertyName) \
+		GAMEPLAYATTRIBUTE_VALUE_SETTER(PropertyName) \
+		GAMEPLAYATTRIBUTE_VALUE_INITTER(PropertyName)
+
+UCLASS()
+class PAPUGIGAME_API UMovementAttributeSet : public UAttributeSet
+{
+	GENERATED_BODY()
+
+public:
+	UMovementAttributeSet();
+
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	virtual void PreAttributeChange(const FGameplayAttribute& Attribute, float& NewValue) override;
+	virtual void PostGameplayEffectExecute(const struct FGameplayEffectModCallbackData& Data) override;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes", ReplicatedUsing = OnRep_MoveSpeed)
+	FGameplayAttributeData MoveSpeed;
+	ATTRIBUTE_ACCESSORS(UMovementAttributeSet, MoveSpeed)
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes", ReplicatedUsing = OnRep_SpeedSprint)
+	FGameplayAttributeData SpeedSprint;
+	ATTRIBUTE_ACCESSORS(UMovementAttributeSet, SpeedSprint)
+
+	UPROPERTY(BlueprintReadOnly, Category = "Attributes", ReplicatedUsing = OnRep_MaxSpeedSprint)
+	FGameplayAttributeData MaxSpeedSprint;
+	ATTRIBUTE_ACCESSORS(UMovementAttributeSet, MaxSpeedSprint)
+
+protected:
+	UFUNCTION()
+	void OnRep_MoveSpeed(const FGameplayAttributeData& OldMoveSpeed);
+
+	UFUNCTION()
+	void OnRep_SpeedSprint(const FGameplayAttributeData& OldSpeed);
+
+	UFUNCTION()
+	void OnRep_MaxSpeedSprint(const FGameplayAttributeData& MaxOldSpeed);
+	
+};
+
+================================================================================
+FILE: DamageExecCalc.cpp
+PATH: Source/PapugiGame/GAS/Calculations/DamageExecCalc.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Calculations/DamageExecCalc.h"
+#include "GAS/Attributes/HealthAttributeSet.h"
+#include "Core/Coop_GameState.h"
+#include "AbilitySystemComponent.h"
+#include "GenericTeamAgentInterface.h"
+
+struct Coop__DamageStatics
+{
+	DECLARE_ATTRIBUTE_CAPTUREDEF(Armor);
+
+	Coop__DamageStatics()
+	{
+		DEFINE_ATTRIBUTE_CAPTUREDEF(UHealthAttributeSet, Armor, Target, false);
+	}
+};
+
+static const Coop__DamageStatics& DamageStatics()
+{
+	static Coop__DamageStatics Statics;
+	return Statics;
+}
+
+
+UDamageExecCalc::UDamageExecCalc()
+{
+	RelevantAttributesToCapture.Add(DamageStatics().ArmorDef);
+}
+
+void UDamageExecCalc::Execute_Implementation(const FGameplayEffectCustomExecutionParameters& ExecutionParams, OUT FGameplayEffectCustomExecutionOutput& OutExecutionOutput) const
+{
+	UAbilitySystemComponent* SourceASC = ExecutionParams.GetSourceAbilitySystemComponent();
+	UAbilitySystemComponent* TargetASC = ExecutionParams.GetTargetAbilitySystemComponent();
+
+	if (!SourceASC || !TargetASC)
+	{
+		return;
+	}
+
+	const FGameplayEffectSpec& Spec = ExecutionParams.GetOwningSpec();
+	FAggregatorEvaluateParameters EvaluateParameters;
+	EvaluateParameters.SourceTags = Spec.CapturedSourceTags.GetAggregatedTags();
+	EvaluateParameters.TargetTags = Spec.CapturedTargetTags.GetAggregatedTags();
+
+	float BaseDamage = Spec.GetSetByCallerMagnitude(FGameplayTag::RequestGameplayTag(FName("Data.Damage")), false, 0.0f);
+	if (BaseDamage <= 0.0f)
+	{
+		return;
+	}
+
+	AActor* SourceActor = SourceASC->GetAvatarActor();
+	AActor* TargetActor = TargetASC->GetAvatarActor();
+
+	if (SourceActor && TargetActor && SourceActor != TargetActor)
+	{
+		if (FGenericTeamId::GetAttitude(SourceActor, TargetActor) == ETeamAttitude::Friendly)
+		{
+			const ACoop_GameState* GS = TargetActor->GetWorld() ? TargetActor->GetWorld()->GetGameState<ACoop_GameState>() : nullptr;
+			const bool bAllowFF = GS ? GS->IsFriendlyFireEnabled() : false;
+
+			static const FGameplayTag BypassFFTag = FGameplayTag::RequestGameplayTag(FName("Damage.BypassFriendlyFire"), false);
+			const bool bBypassFF = BypassFFTag.IsValid() && EvaluateParameters.SourceTags && EvaluateParameters.SourceTags->HasTag(BypassFFTag);
+
+			if (!bAllowFF && !bBypassFF)
+			{
+				return;
+			}
+
+			if (GS && !bBypassFF)
+			{
+				BaseDamage *= GS->GetFriendlyFireMultiplier();
+			}
+		}
+	}
+
+	float Armor = 0.0f;
+	ExecutionParams.AttemptCalculateCapturedAttributeMagnitude(DamageStatics().ArmorDef, EvaluateParameters, Armor);
+	Armor = FMath::Max(Armor, 0.0f);
+
+	const float DamageMitigation = 100.0f / (100.0f + Armor);
+	const float FinalDamage = FMath::Max(BaseDamage * DamageMitigation, 0.0f);
+
+	if (FinalDamage > 0.0f)
+	{
+		OutExecutionOutput.AddOutputModifier(FGameplayModifierEvaluatedData(
+			UHealthAttributeSet::GetIncomingDamageAttribute(),
+			EGameplayModOp::Additive,
+			FinalDamage
+		));
+	}
+}
+
+================================================================================
+FILE: DamageExecCalc.h
+PATH: Source/PapugiGame/GAS/Calculations/DamageExecCalc.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameplayEffectExecutionCalculation.h"
+#include "DamageExecCalc.generated.h"
+
+UCLASS()
+class PAPUGIGAME_API UDamageExecCalc : public UGameplayEffectExecutionCalculation
+{
+	GENERATED_BODY()
+	
+public: 
+	UDamageExecCalc();
+
+	virtual void Execute_Implementation(const FGameplayEffectCustomExecutionParameters& ExecutionParams, OUT FGameplayEffectCustomExecutionOutput& OutExecutionOutput) const override;
+};
+
+================================================================================
+FILE: ANS_SendGameplayEvent.cpp
+PATH: Source/PapugiGame/GAS/Notifies/ANS_SendGameplayEvent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "GAS/Notifies/ANS_SendGameplayEvent.h"
+#include "AbilitySystemGlobals.h"
+#include "AbilitySystemComponent.h"
+
+void UANS_SendGameplayEvent::NotifyTick(USkeletalMeshComponent* MeshComp, UAnimSequenceBase* Animation, float FrameDeltaTime, const FAnimNotifyEventReference& EventReference)
+{
+	Super::NotifyTick(MeshComp, Animation, FrameDeltaTime, EventReference);
+
+	if (!MeshComp || !MeshComp->GetOwner())
+	{
+		return;
+	}
+
+	if (UAbilitySystemComponent* ASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(MeshComp->GetOwner()))
+	{
+		FGameplayEventData EventData;
+		EventData.EventTag = EventTag;
+		EventData.Instigator = MeshComp->GetOwner();
+		EventData.Target = MeshComp->GetOwner();
+
+		ASC->HandleGameplayEvent(EventTag, &EventData);
+	}
+}
+
+================================================================================
+FILE: ANS_SendGameplayEvent.h
+PATH: Source/PapugiGame/GAS/Notifies/ANS_SendGameplayEvent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Animation/AnimNotifies/AnimNotifyState.h"
+#include "GameplayTagContainer.h"
+#include "ANS_SendGameplayEvent.generated.h"
+
+UCLASS(meta = (DisplayName = "Send Gameplay Event (State)"))
+class PAPUGIGAME_API UANS_SendGameplayEvent : public UAnimNotifyState
+{
+	GENERATED_BODY()
+	
+public:
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Coop|GAS")
+	FGameplayTag EventTag;
+
+	virtual void NotifyTick(USkeletalMeshComponent* MeshComp, UAnimSequenceBase* Animation, float FrameDeltaTime, const FAnimNotifyEventReference& EventReference) override;
+};
+
+================================================================================
+FILE: InputConfig.cpp
+PATH: Source/PapugiGame/Input/InputConfig.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Input/InputConfig.h"
+#include "InputAction.h"
+
+FGameplayTag UInputConfig::FindAbilityTagForInputAction(const UInputAction* InputAction, bool bLogNotFound) const
+{
+	for (const FCoop_InputAction& Info : InputActions)
+	{
+		if (Info.InputAction && Info.InputAction == InputAction)
+		{
+			return Info.InputTag;
+		}
+	}
+
+	if (bLogNotFound)
+	{
+		UE_LOG(LogTemp, Error, TEXT("Not found GameplayTag for InputAction [%s] in InputConfig"), *InputAction->GetName());
+	}
+
+	return FGameplayTag();
+}
+
+================================================================================
+FILE: InputConfig.h
+PATH: Source/PapugiGame/Input/InputConfig.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/DataAsset.h"
+#include "GameplayTagContainer.h"
+#include "InputConfig.generated.h"
+
+class UInputAction;
+
+USTRUCT(BlueprintType)
+struct FCoop_InputAction
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly)
+	TObjectPtr<UInputAction> InputAction = nullptr;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly)
+	FGameplayTag InputTag;
+};
+
+UCLASS()
+class PAPUGIGAME_API UInputConfig : public UDataAsset
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+	TArray<FCoop_InputAction> InputActions;
+
+	FGameplayTag FindAbilityTagForInputAction(const UInputAction* InputAction, bool bLogNotFound = false) const;
+	
+};
+
+================================================================================
+FILE: AIAgent.cpp
+PATH: Source/PapugiGame/Interfaces/AIAgent.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Interfaces/AIAgent.h"
+
+// Add default functionality here for any IAIAgent functions that are not pure virtual.
+
+================================================================================
+FILE: AIAgent.h
+PATH: Source/PapugiGame/Interfaces/AIAgent.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/Interface.h"
+#include "AIAgent.generated.h"
+
+class UBehaviorTree;
+
+UINTERFACE(MinimalAPI, BlueprintType)
+class UAIAgent : public UInterface
+{
+	GENERATED_BODY()
+};
+
+class PAPUGIGAME_API IAIAgent
+{
+	GENERATED_BODY()
+
+public:
+	virtual UBehaviorTree* GetBehaviorTree() const { return nullptr; }
+};
+
+================================================================================
+FILE: HeroInit.cpp
+PATH: Source/PapugiGame/Interfaces/HeroInit.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Interfaces/HeroInit.h"
+
+// Add default functionality here for any IHeroInit functions that are not pure virtual.
+
+================================================================================
+FILE: HeroInit.h
+PATH: Source/PapugiGame/Interfaces/HeroInit.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/Interface.h"
+#include "HeroInit.generated.h"
+
+class UHeroClassInfo;
+
+UINTERFACE(MinimalAPI)
+class UHeroInit : public UInterface
+{
+	GENERATED_BODY()
+};
+
+class PAPUGIGAME_API IHeroInit
+{
+	GENERATED_BODY()
+
+public:
+	virtual void OnHeroInitialized(UHeroClassInfo* ClassInfo) = 0;
+};
+
+================================================================================
+FILE: Interactable.cpp
+PATH: Source/PapugiGame/Interfaces/Interactable.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Interfaces/Interactable.h"
+
+// Add default functionality here for any IInteractable functions that are not pure virtual.
+
+================================================================================
+FILE: Interactable.h
+PATH: Source/PapugiGame/Interfaces/Interactable.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/Interface.h"
+#include "Interactable.generated.h"
+
+class AActor;
+
+UINTERFACE(MinimalAPI, Blueprintable)
+class UInteractable : public UInterface
+{
+	GENERATED_BODY()
+};
+
+
+class PAPUGIGAME_API IInteractable
+{
+	GENERATED_BODY()
+
+public:
+	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Interaction")
+	void Interact(AActor* Instigator);
+};
+
+================================================================================
+FILE: Possessable.cpp
+PATH: Source/PapugiGame/Interfaces/Possessable.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "Interfaces/Possessable.h"
+
+UInputMappingContext* IPossessable::GetPossessInputMapping() const
+{
+	return nullptr;
+}
+
+FGameplayTag IPossessable::GetHUDModeTag() const
+{
+	return FGameplayTag();
+}
+
+bool IPossessable::CanPossessed() const
+{
+	return true;
+}
+
+================================================================================
+FILE: Possessable.h
+PATH: Source/PapugiGame/Interfaces/Possessable.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/Interface.h"
+#include "GameplayTagContainer.h"
+#include "Possessable.generated.h"
+
+class UInputMappingContext;
+
+UINTERFACE(MinimalAPI, BlueprintType)
+class UPossessable : public UInterface
+{
+	GENERATED_BODY()
+};
+
+class PAPUGIGAME_API IPossessable
+{
+	GENERATED_BODY()
+
+public:
+	virtual UInputMappingContext* GetPossessInputMapping() const;
+	virtual FGameplayTag GetHUDModeTag() const;
+	virtual bool CanPossessed() const;
+};
+
+================================================================================
+FILE: PapugiGame.Build.cs
+PATH: Source/PapugiGame/PapugiGame.Build.cs
+================================================================================
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+using UnrealBuildTool;
+
+public class PapugiGame : ModuleRules
+{
+    public PapugiGame(ReadOnlyTargetRules Target) : base(Target)
+    {
+        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+
+        PublicIncludePaths.AddRange(new string[] {
+            ModuleDirectory
+        });
+
+        PublicDependencyModuleNames.AddRange(new string[] {
+            "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput",
+            "GameplayAbilities", "GameplayTags", "GameplayTasks", "PCG",
+            "Slate", "SlateCore", "AIModule", "NavigationSystem", "Niagara"
+        });
+
+        PrivateDependencyModuleNames.AddRange(new string[] { });
+    }
+}
+
+================================================================================
+FILE: PapugiGame.cpp
+PATH: Source/PapugiGame/PapugiGame.cpp
+================================================================================
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#include "PapugiGame.h"
+#include "Modules/ModuleManager.h"
+
+IMPLEMENT_PRIMARY_GAME_MODULE( FDefaultGameModuleImpl, PapugiGame, "PapugiGame" );
+
+================================================================================
+FILE: PapugiGame.h
+PATH: Source/PapugiGame/PapugiGame.h
+================================================================================
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+
+================================================================================
+FILE: HealthBarWidget.cpp
+PATH: Source/PapugiGame/UI/HealthBarWidget.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "UI/HealthBarWidget.h"
+#include "Components/Health/HealthComponent.h"
+#include "GameFramework/Pawn.h"
+
+void UHealthBarWidget::NativeConstruct()
+{
+	SetVisibility(ESlateVisibility::Collapsed);
+
+	Super::NativeConstruct();
+}
+
+void UHealthBarWidget::BindToPawn(APawn* NewPawn)
+{
+	if (UHealthComponent* HealthComp = NewPawn->FindComponentByClass<UHealthComponent>())
+	{
+		HealthComp->OnHealthChangedDelegate.RemoveDynamic(this, &UHealthBarWidget::HandleHealthChanged);
+		HealthComp->OnHealthChangedDelegate.AddDynamic(this, &UHealthBarWidget::HandleHealthChanged);
+
+		SetVisibility(ESlateVisibility::SelfHitTestInvisible);
+		HandleHealthChanged(HealthComp->GetCurrentHealth(), HealthComp->GetMaxHealth());
+	}
+	else
+	{
+		SetVisibility(ESlateVisibility::Collapsed);
+	}
+}
+
+void UHealthBarWidget::UnbindFromPawn(APawn* OldPawn)
+{
+	if (UHealthComponent* HealthComp = OldPawn->FindComponentByClass<UHealthComponent>())
+	{
+		HealthComp->OnHealthChangedDelegate.RemoveDynamic(this, &UHealthBarWidget::HandleHealthChanged);
+	}
+
+	SetVisibility(ESlateVisibility::Collapsed);
+}
+
+void UHealthBarWidget::HandleHealthChanged(float CurrentHealth, float MaxHealth)
+{
+	const float Percent = (MaxHealth > 0.0f) ? FMath::Clamp(CurrentHealth / MaxHealth, 0.0f, 1.0f) : 0.0f;
+	OnHealthUpdated(CurrentHealth, MaxHealth, Percent);
+}
+
+================================================================================
+FILE: HealthBarWidget.h
+PATH: Source/PapugiGame/UI/HealthBarWidget.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UI/PawnWidgetBase.h"
+#include "HealthBarWidget.generated.h"
+
+UCLASS(Abstract)
+class PAPUGIGAME_API UHealthBarWidget : public UPawnWidgetBase
+{
+	GENERATED_BODY()
+	
+protected:
+	virtual void NativeConstruct() override;
+	virtual void BindToPawn(APawn* NewPawn) override;
+	virtual void UnbindFromPawn(APawn* OldPawn) override;
+
+	UFUNCTION()
+	void HandleHealthChanged(float CurrentHealth, float MaxHealth);
+
+	UFUNCTION(BlueprintImplementableEvent, Category = "Coop|UI")
+	void OnHealthUpdated(float CurrentHealth, float MaxHealth, float HealthPercent);
+};
+
+================================================================================
+FILE: PawnWidgetBase.cpp
+PATH: Source/PapugiGame/UI/PawnWidgetBase.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "UI/PawnWidgetBase.h"
+#include "Controllers/Coop_PlayerController.h"
+
+void UPawnWidgetBase::NativeConstruct()
+{
+	Super::NativeConstruct();
+
+	if (APlayerController* PC = GetOwningPlayer())
+	{
+		PC->GetOnNewPawnNotifier().AddUObject(this, &UPawnWidgetBase::HandlePawnChanged);
+		HandlePawnChanged(PC->GetPawn());
+	}
+}
+
+void UPawnWidgetBase::NativeDestruct()
+{
+	if (APlayerController* PC = GetOwningPlayer())
+	{
+		PC->GetOnNewPawnNotifier().RemoveAll(this);
+	}
+
+	HandlePawnChanged(nullptr);
+	Super::NativeDestruct();
+}
+
+void UPawnWidgetBase::HandlePawnChanged(APawn* NewPawn)
+{
+	if (ObservedPawn.Get() == NewPawn)
+	{
+		return;
+	}
+
+	if (ObservedPawn.IsValid())
+	{
+		UnbindFromPawn(ObservedPawn.Get());
+		ObservedPawn.Reset();
+	}
+
+	ObservedPawn = NewPawn;
+
+	if (NewPawn)
+	{
+		BindToPawn(NewPawn);
+	}
+}
+
+================================================================================
+FILE: PawnWidgetBase.h
+PATH: Source/PapugiGame/UI/PawnWidgetBase.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Blueprint/UserWidget.h"
+#include "PawnWidgetBase.generated.h"
+
+UCLASS(Abstract)
+class PAPUGIGAME_API UPawnWidgetBase : public UUserWidget
+{
+	GENERATED_BODY()
+	
+protected:
+	virtual void NativeConstruct() override;
+	virtual void NativeDestruct() override;
+
+	virtual void BindToPawn(APawn* NewPawn) {}
+	virtual void UnbindFromPawn(APawn* OldPawn) {}
+
+private:
+	void HandlePawnChanged(APawn* NewPawn);
+
+	TWeakObjectPtr<APawn> ObservedPawn;
+};
+
+================================================================================
+FILE: WeaponAmmoWidget.cpp
+PATH: Source/PapugiGame/UI/WeaponAmmoWidget.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "UI/WeaponAmmoWidget.h"
+#include "Components/Equipment/EquipmentComponent.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Equipment/Components/AmmoComponent.h"
+#include "GameFramework/Pawn.h"
+
+void UWeaponAmmoWidget::NativeConstruct()
+{
+	SetVisibility(ESlateVisibility::Collapsed);
+
+	Super::NativeConstruct();
+}
+
+void UWeaponAmmoWidget::BindToPawn(APawn* NewPawn)
+{
+	if (UEquipmentComponent* EquipComp = NewPawn->FindComponentByClass<UEquipmentComponent>())
+	{
+		EquipComp->OnEquipmentChanged.RemoveDynamic(this, &UWeaponAmmoWidget::HandleEquipmentChanged);
+		EquipComp->OnEquipmentChanged.AddDynamic(this, &UWeaponAmmoWidget::HandleEquipmentChanged);
+
+		HandleEquipmentChanged(EquipComp->GetCurrentItem());
+	}
+	else
+	{
+		HandleEquipmentChanged(nullptr);
+	}
+}
+
+void UWeaponAmmoWidget::UnbindFromPawn(APawn* OldPawn)
+{
+	UnbindFromAmmo();
+
+	if (UEquipmentComponent* EquipComp = OldPawn->FindComponentByClass<UEquipmentComponent>())
+	{
+		EquipComp->OnEquipmentChanged.RemoveDynamic(this, &UWeaponAmmoWidget::HandleEquipmentChanged);
+	}
+
+	SetVisibility(ESlateVisibility::Collapsed);
+}
+
+void UWeaponAmmoWidget::HandleEquipmentChanged(ABaseEquipment* NewEquipment)
+{
+	UnbindFromAmmo();
+
+	if (NewEquipment)
+	{
+		if (UAmmoComponent* AmmoComp = NewEquipment->FindComponentByClass<UAmmoComponent>())
+		{
+			ObservedAmmoComponent = AmmoComp;
+			AmmoComp->OnAmmoChanged.RemoveDynamic(this, &UWeaponAmmoWidget::HandleAmmoChanged);
+			AmmoComp->OnAmmoChanged.AddDynamic(this, &UWeaponAmmoWidget::HandleAmmoChanged);
+
+			SetVisibility(ESlateVisibility::SelfHitTestInvisible);
+			HandleAmmoChanged(AmmoComp->CurrentAmmo, AmmoComp->MaxAmmo);
+			return;
+		}
+	}
+
+	SetVisibility(ESlateVisibility::Collapsed);
+}
+
+void UWeaponAmmoWidget::HandleAmmoChanged(int32 CurrentAmmo, int32 MaxAmmo)
+{
+	OnAmmoUpdated(CurrentAmmo, MaxAmmo);
+}
+
+void UWeaponAmmoWidget::UnbindFromAmmo()
+{
+	if (ObservedAmmoComponent.IsValid())
+	{
+		ObservedAmmoComponent->OnAmmoChanged.RemoveDynamic(this, &UWeaponAmmoWidget::HandleAmmoChanged);
+		ObservedAmmoComponent.Reset();
+	}
+}
+
+================================================================================
+FILE: WeaponAmmoWidget.h
+PATH: Source/PapugiGame/UI/WeaponAmmoWidget.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UI/PawnWidgetBase.h"
+#include "WeaponAmmoWidget.generated.h"
+
+class ABaseEquipment;
+class UAmmoComponent;
+
+UCLASS(Abstract)
+class PAPUGIGAME_API UWeaponAmmoWidget : public UPawnWidgetBase
+{
+	GENERATED_BODY()
+
+protected:
+	virtual void NativeConstruct() override;
+	virtual void BindToPawn(APawn* NewPawn) override;
+	virtual void UnbindFromPawn(APawn* OldPawn) override;
+
+	UFUNCTION()
+	void HandleEquipmentChanged(ABaseEquipment* NewEquipment);
+
+	UFUNCTION()
+	void HandleAmmoChanged(int32 CurrentAmmo, int32 MaxAmmo);
+
+	UFUNCTION(BlueprintImplementableEvent, Category = "Coop|UI")
+	void OnAmmoUpdated(int32 CurrentAmmo, int32 MaxAmmo);
+
+private:
+	void UnbindFromAmmo();
+
+	TWeakObjectPtr<UAmmoComponent> ObservedAmmoComponent;
+};
+
+================================================================================
+FILE: PapugiGameEditor.Target.cs
+PATH: Source/PapugiGameEditor.Target.cs
+================================================================================
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+using UnrealBuildTool;
+using System.Collections.Generic;
+
+public class PapugiGameEditorTarget : TargetRules
+{
+	public PapugiGameEditorTarget( TargetInfo Target) : base(Target)
+	{
+		Type = TargetType.Editor;
+		DefaultBuildSettings = BuildSettingsVersion.V7;
+		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;
+		ExtraModuleNames.Add("PapugiGame");
+	}
+}
+
