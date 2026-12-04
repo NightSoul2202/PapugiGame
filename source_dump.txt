@@ -1,5 +1,5 @@
 PROJECT: PapugiGame
-TOTAL FILES: 78
+TOTAL FILES: 82
 
 ================================================================================
 FILE: DefaultGameplayTags.ini
@@ -51,6 +51,338 @@ public class PapugiGameTarget : TargetRules
 }
 
 ================================================================================
+FILE: BTService_UpdateTargetAndRange.cpp
+PATH: Source/PapugiGame/AI/Services/BTService_UpdateTargetAndRange.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "AI/Services/BTService_UpdateTargetAndRange.h"
+#include "AIController.h"
+#include "BehaviorTree/BlackboardComponent.h"
+#include "BehaviorTree/BehaviorTree.h"
+#include "Perception/AIPerceptionComponent.h"
+#include "Characters/Coop_CharacterBase.h"
+#include "Equipment/Components/MeleeComponent.h"
+
+UBTService_UpdateTargetAndRange::UBTService_UpdateTargetAndRange()
+{
+	NodeName = TEXT("Update Target And Range");
+	Interval = 0.25f;
+	RandomDeviation = 0.05f;
+
+	TargetActorKey.AddObjectFilter(this, GET_MEMBER_NAME_CHECKED(UBTService_UpdateTargetAndRange, TargetActorKey), AActor::StaticClass());
+	LastKnownLocationKey.AddVectorFilter(this, GET_MEMBER_NAME_CHECKED(UBTService_UpdateTargetAndRange, LastKnownLocationKey));
+	IsInAttackRangeKey.AddBoolFilter(this, GET_MEMBER_NAME_CHECKED(UBTService_UpdateTargetAndRange, IsInAttackRangeKey));
+}
+
+void UBTService_UpdateTargetAndRange::InitializeFromAsset(UBehaviorTree& Asset)
+{
+	Super::InitializeFromAsset(Asset);
+
+	if (const UBlackboardData* BBAsset = GetBlackboardAsset())
+	{
+		TargetActorKey.ResolveSelectedKey(*BBAsset);
+		LastKnownLocationKey.ResolveSelectedKey(*BBAsset);
+		IsInAttackRangeKey.ResolveSelectedKey(*BBAsset);
+	}
+}
+
+void UBTService_UpdateTargetAndRange::TickNode(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds)
+{
+	Super::TickNode(OwnerComp, NodeMemory, DeltaSeconds);
+
+	AAIController* AICon = OwnerComp.GetAIOwner();
+	APawn* ControlledPawn = AICon ? AICon->GetPawn() : nullptr;
+	UBlackboardComponent* BB = OwnerComp.GetBlackboardComponent();
+	UAIPerceptionComponent* PerceptionComp = AICon ? AICon->GetPerceptionComponent() : nullptr;
+
+	if (!ControlledPawn || !BB || !PerceptionComp)
+	{
+		return;
+	}
+
+	TArray<AActor*> PerceivedActors;
+	PerceptionComp->GetCurrentlyPerceivedActors(nullptr, PerceivedActors);
+
+	AActor* BestTarget = nullptr;
+	float BestDistSq = TNumericLimits<float>::Max();
+	const FVector MyLocation = ControlledPawn->GetActorLocation();
+
+	for (AActor* Candidate : PerceivedActors)
+	{
+		if (!IsValid(Candidate) || AICon->GetTeamAttitudeTowards(*Candidate) != ETeamAttitude::Hostile)
+		{
+			continue;
+		}
+
+		if (const ACoop_CharacterBase* CoopChar = Cast<const ACoop_CharacterBase>(Candidate))
+		{
+			if (CoopChar->IsDead())
+			{
+				continue;
+			}
+		}
+
+		const float DistSq = FVector::DistSquared(MyLocation, Candidate->GetActorLocation());
+		if (DistSq < BestDistSq)
+		{
+			BestDistSq = DistSq;
+			BestTarget = Candidate;
+		}
+	}
+
+	if (BestTarget)
+	{
+		BB->SetValueAsObject(TargetActorKey.SelectedKeyName, BestTarget);
+		BB->SetValueAsVector(LastKnownLocationKey.SelectedKeyName, BestTarget->GetActorLocation());
+
+		const float AttackRange = ResolveAttackRange(ControlledPawn);
+		BB->SetValueAsBool(IsInAttackRangeKey.SelectedKeyName, BestDistSq <= FMath::Square(AttackRange));
+	}
+	else
+	{
+		BB->ClearValue(TargetActorKey.SelectedKeyName);
+		BB->SetValueAsBool(IsInAttackRangeKey.SelectedKeyName, false);
+	}
+}
+
+float UBTService_UpdateTargetAndRange::ResolveAttackRange(const APawn* ControlledPawn) const
+{
+	if (const UMeleeComponent* MeleeComp = ControlledPawn->FindComponentByClass<UMeleeComponent>())
+	{
+		return MeleeComp->TraceDistance;
+	}
+
+	return FallbackAttackRange;
+}
+
+================================================================================
+FILE: BTService_UpdateTargetAndRange.h
+PATH: Source/PapugiGame/AI/Services/BTService_UpdateTargetAndRange.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "BehaviorTree/BTService.h"
+#include "BTService_UpdateTargetAndRange.generated.h"
+
+UCLASS()
+class PAPUGIGAME_API UBTService_UpdateTargetAndRange : public UBTService
+{
+	GENERATED_BODY()
+
+public:
+	UBTService_UpdateTargetAndRange();
+
+protected:
+	virtual void InitializeFromAsset(UBehaviorTree& Asset) override;
+	virtual void TickNode(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds) override;
+
+	UPROPERTY(EditAnywhere, Category = "Coop|Blackboard")
+	FBlackboardKeySelector TargetActorKey;
+
+	UPROPERTY(EditAnywhere, Category = "Coop|Blackboard")
+	FBlackboardKeySelector LastKnownLocationKey;
+
+	UPROPERTY(EditAnywhere, Category = "Coop|Blackboard")
+	FBlackboardKeySelector IsInAttackRangeKey;
+
+	UPROPERTY(EditAnywhere, Category = "Coop|Combat", meta = (ClampMin = "10.0"))
+	float FallbackAttackRange = 150.0f;
+
+private:
+	float ResolveAttackRange(const APawn* ControlledPawn) const;
+
+};
+
+================================================================================
+FILE: BTTask_ActivateAbilityByTag.cpp
+PATH: Source/PapugiGame/AI/Tasks/BTTask_ActivateAbilityByTag.cpp
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+
+#include "AI/Tasks/BTTask_ActivateAbilityByTag.h"
+#include "AIController.h"
+#include "AbilitySystemComponent.h"
+#include "AbilitySystemGlobals.h"
+#include "Abilities/GameplayAbility.h"
+
+UBTTask_ActivateAbilityByTag::UBTTask_ActivateAbilityByTag()
+{
+	NodeName = TEXT("Activate Ability By Tag");
+	bNotifyTaskFinished = true;
+}
+
+uint16 UBTTask_ActivateAbilityByTag::GetInstanceMemorySize() const
+{
+	return sizeof(FBTActivateAbilityMemory);
+}
+
+EBTNodeResult::Type UBTTask_ActivateAbilityByTag::ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
+{
+	if (!AbilityTag.IsValid())
+	{
+		return EBTNodeResult::Failed;
+	}
+
+	AAIController* AICon = OwnerComp.GetAIOwner();
+	APawn* Pawn = AICon ? AICon->GetPawn() : nullptr;
+	UAbilitySystemComponent* ASC = Pawn ? UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(Pawn) : nullptr;
+	if (!ASC)
+	{
+		return EBTNodeResult::Failed;
+	}
+
+	FGameplayAbilitySpecHandle MatchingHandle;
+	{
+		FScopedAbilityListLock ActiveScopeLock(*ASC);
+		for (const FGameplayAbilitySpec& Spec : ASC->GetActivatableAbilities())
+		{
+			if (Spec.Ability && Spec.Ability->GetAssetTags().HasTag(AbilityTag))
+			{
+				MatchingHandle = Spec.Handle;
+				break;
+			}
+		}
+	}
+
+	if (!MatchingHandle.IsValid())
+	{
+		return EBTNodeResult::Failed;
+	}
+
+	FBTActivateAbilityMemory* Memory = CastInstanceNodeMemory<FBTActivateAbilityMemory>(NodeMemory);
+	Memory->CachedASC = ASC;
+	Memory->ActiveSpecHandle = MatchingHandle;
+
+	TWeakObjectPtr<UBehaviorTreeComponent> WeakOwnerComp(&OwnerComp);
+	Memory->AbilityEndedDelegateHandle = ASC->OnAbilityEnded.AddLambda(
+		[this, WeakOwnerComp, MatchingHandle](const FAbilityEndedData& EndedData)
+		{
+			if (EndedData.AbilitySpecHandle == MatchingHandle && WeakOwnerComp.IsValid())
+			{
+				const EBTNodeResult::Type Result = EndedData.bWasCancelled ? EBTNodeResult::Failed : EBTNodeResult::Succeeded;
+				FinishLatentTask(*WeakOwnerComp.Get(), Result);
+			}
+		});
+
+	const bool bActivated = ASC->TryActivateAbility(MatchingHandle);
+	if (!bActivated)
+	{
+		CleanupDelegate(Memory);
+		return EBTNodeResult::Failed;
+	}
+
+	const FGameplayAbilitySpec* ActiveSpec = ASC->FindAbilitySpecFromHandle(MatchingHandle);
+	if (!ActiveSpec || !ActiveSpec->IsActive())
+	{
+		CleanupDelegate(Memory);
+		return EBTNodeResult::Succeeded;
+	}
+
+	return EBTNodeResult::InProgress;
+}
+
+EBTNodeResult::Type UBTTask_ActivateAbilityByTag::AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
+{
+	FBTActivateAbilityMemory* Memory = CastInstanceNodeMemory<FBTActivateAbilityMemory>(NodeMemory);
+	CleanupDelegate(Memory);
+
+	if (UAbilitySystemComponent* ASC = Memory->CachedASC.Get())
+	{
+		if (Memory->ActiveSpecHandle.IsValid())
+		{
+			ASC->CancelAbilityHandle(Memory->ActiveSpecHandle);
+		}
+	}
+
+	return EBTNodeResult::Aborted;
+}
+
+void UBTTask_ActivateAbilityByTag::OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, EBTNodeResult::Type TaskResult)
+{
+	Super::OnTaskFinished(OwnerComp, NodeMemory, TaskResult);
+
+	FBTActivateAbilityMemory* Memory = CastInstanceNodeMemory<FBTActivateAbilityMemory>(NodeMemory);
+	CleanupDelegate(Memory);
+	Memory->CachedASC.Reset();
+	Memory->ActiveSpecHandle = FGameplayAbilitySpecHandle();
+}
+
+FString UBTTask_ActivateAbilityByTag::GetStaticDescription() const
+{
+	return FString::Printf(TEXT("Activate GAS Ability: %s"), AbilityTag.IsValid() ? *AbilityTag.ToString() : TEXT("None"));
+}
+
+void UBTTask_ActivateAbilityByTag::CleanupDelegate(FBTActivateAbilityMemory* Memory) const
+{
+	if (!Memory)
+	{
+		return;
+	}
+
+	if (UAbilitySystemComponent* ASC = Memory->CachedASC.Get())
+	{
+		if (Memory->AbilityEndedDelegateHandle.IsValid())
+		{
+			ASC->OnAbilityEnded.Remove(Memory->AbilityEndedDelegateHandle);
+		}
+	}
+
+	Memory->AbilityEndedDelegateHandle.Reset();
+}
+
+================================================================================
+FILE: BTTask_ActivateAbilityByTag.h
+PATH: Source/PapugiGame/AI/Tasks/BTTask_ActivateAbilityByTag.h
+================================================================================
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "BehaviorTree/BTTaskNode.h"
+#include "GameplayTagContainer.h"
+#include "GameplayAbilitySpecHandle.h"
+#include "BTTask_ActivateAbilityByTag.generated.h"
+
+class UAbilitySystemComponent;
+
+struct FBTActivateAbilityMemory
+{
+	TWeakObjectPtr<UAbilitySystemComponent> CachedASC;
+	FGameplayAbilitySpecHandle ActiveSpecHandle;
+	FDelegateHandle AbilityEndedDelegateHandle;
+};
+
+UCLASS()
+class PAPUGIGAME_API UBTTask_ActivateAbilityByTag : public UBTTaskNode
+{
+	GENERATED_BODY()
+	
+public:
+	UBTTask_ActivateAbilityByTag();
+
+	virtual uint16 GetInstanceMemorySize() const override;
+	virtual EBTNodeResult::Type ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
+	virtual EBTNodeResult::Type AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
+	virtual void OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, EBTNodeResult::Type TaskResult) override;
+	virtual FString GetStaticDescription() const override;
+
+protected:
+	UPROPERTY(EditAnywhere, Category = "Coop|GAS")
+	FGameplayTag AbilityTag;
+
+private:
+	void CleanupDelegate(FBTActivateAbilityMemory* Memory) const;
+
+};
+
+================================================================================
 FILE: Coop_AICharacter.cpp
 PATH: Source/PapugiGame/Characters/Coop_AICharacter.cpp
 ================================================================================
@@ -63,6 +395,8 @@ PATH: Source/PapugiGame/Characters/Coop_AICharacter.cpp
 #include "GAS/Attributes/HealthAttributeSet.h"
 #include "GAS/Attributes/MovementAttributeSet.h"
 #include "AbilitySystemComponent.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Components/Equipment/EquipmentComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "AIController.h"
@@ -84,6 +418,8 @@ ACoop_AICharacter::ACoop_AICharacter(const FObjectInitializer& ObjectInitializer
 	HealthAttributeSet = CreateDefaultSubobject<UHealthAttributeSet>(TEXT("HealthAttributeSet"));
 	MovementAttributeSet = CreateDefaultSubobject<UMovementAttributeSet>(TEXT("MovementAttributeSet"));
 
+	EquipmentComponent = CreateDefaultSubobject<UEquipmentComponent>(TEXT("EquipmentComponent"));
+
 	if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
 	{
 		MoveComp->DefaultLandMovementMode = MOVE_NavWalking;
@@ -93,7 +429,7 @@ ACoop_AICharacter::ACoop_AICharacter(const FObjectInitializer& ObjectInitializer
 
 	if (USkeletalMeshComponent* MeshComp = GetMesh())
 	{
-		MeshComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+		MeshComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickMontagesWhenNotRendered;
 	}
 
 	bUseControllerRotationYaw = false;
@@ -142,6 +478,24 @@ void ACoop_AICharacter::InitializeAIStatsAndAbilities()
 			AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(AbilityClass, 1, INDEX_NONE, this));
 		}
 	}
+
+	if (EquipmentComponent && EnemyData->StartingWeapon)
+	{
+		const FTransform SpawnTransform = GetActorTransform();
+		ABaseEquipment* SpawnedWeapon = GetWorld()->SpawnActorDeferred<ABaseEquipment>(
+			EnemyData->StartingWeapon,
+			SpawnTransform,
+			this,
+			this,
+			ESpawnActorCollisionHandlingMethod::AlwaysSpawn
+		);
+
+		if (SpawnedWeapon)
+		{
+			SpawnedWeapon->FinishSpawning(SpawnTransform);
+			EquipmentComponent->EquipItem(SpawnedWeapon);
+		}
+	}
 }
 
 void ACoop_AICharacter::ApplyStartupEffect(TSubclassOf<UGameplayEffect> EffectClass)
@@ -173,6 +527,11 @@ void ACoop_AICharacter::OnDeathStarted()
 			{
 				Brain->StopLogic(TEXT("Dead"));
 			}
+		}
+
+		if (EquipmentComponent) 
+		{
+			EquipmentComponent->DropItem();
 		}
 
 		DetachFromControllerPendingDestroy();
@@ -213,6 +572,7 @@ class UHealthAttributeSet;
 class UMovementAttributeSet;
 class UEnemyDataAsset;
 class UGameplayEffect;
+class UEquipmentComponent;
 
 UCLASS()
 class PAPUGIGAME_API ACoop_AICharacter : public ACoop_CharacterBase, public IAIAgent
@@ -247,6 +607,9 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|AI")
 	TObjectPtr<UEnemyDataAsset> EnemyData;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Components")
+	TObjectPtr<UEquipmentComponent> EquipmentComponent;
 };
 
 ================================================================================
@@ -317,12 +680,13 @@ void ACoop_CharacterBase::HandleDeath()
 		return;
 	}
 
+	bIsDead = true;
+
 	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
 	{
 		ASC->CancelAbilities();
 	}
-
-	bIsDead = true;
+	
 	OnRep_IsDead();
 }
 
@@ -517,18 +881,10 @@ void ACoop_PlayerCharacter::PossessedBy(AController* NewController)
 {
 	Super::PossessedBy(NewController);
 
-	ACoop_PlayerState* PS = GetPlayerState<ACoop_PlayerState>();
-	if (!PS)
-	{
-		return;
-	}
+	InitAbilitySystemAndComponents();
 
-	UAbilitySystemComponent* ASC = PS->GetAbilitySystemComponent();
-	ASC->InitAbilityActorInfo(PS, this);
-
-	InitializeCharacterComponents(ASC);
-
-	if (HasAuthority() && !bHasInitializedClassAndAbilities)
+	UAbilitySystemComponent* ASC = GetAbilitySystemComponent();
+	if (HasAuthority() && ASC && !bHasInitializedClassAndAbilities)
 	{
 		bHasInitializedClassAndAbilities = true;
 
@@ -553,13 +909,21 @@ void ACoop_PlayerCharacter::OnRep_PlayerState()
 {
 	Super::OnRep_PlayerState();
 
-	if (ACoop_PlayerState* PS = GetPlayerState<ACoop_PlayerState>())
-	{
-		UAbilitySystemComponent* ASC = PS->GetAbilitySystemComponent();
-		ASC->InitAbilityActorInfo(PS, this);
+	InitAbilitySystemAndComponents();
+}
 
-		InitializeCharacterComponents(ASC);
-	}
+void ACoop_PlayerCharacter::OnRep_Controller()
+{
+	Super::OnRep_Controller();
+
+	InitAbilitySystemAndComponents();
+}
+
+void ACoop_PlayerCharacter::PawnClientRestart()
+{
+	Super::PawnClientRestart();
+
+	InitAbilitySystemAndComponents();
 }
 
 void ACoop_PlayerCharacter::OnDeathStarted()
@@ -628,6 +992,23 @@ void ACoop_PlayerCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInp
 	}
 }
 
+void ACoop_PlayerCharacter::InitAbilitySystemAndComponents()
+{
+	ACoop_PlayerState* PS = GetPlayerState<ACoop_PlayerState>();
+	if (!PS)
+	{
+		return;
+	}
+
+	UAbilitySystemComponent* ASC = PS->GetAbilitySystemComponent();
+	if (!ASC)
+	{
+		return;
+	}
+
+	ASC->InitAbilityActorInfo(PS, this);
+	InitializeCharacterComponents(ASC);
+}
 
 void ACoop_PlayerCharacter::StartCrouching()
 {
@@ -793,6 +1174,9 @@ public:
 	virtual void PossessedBy(AController* NewController) override;
 	virtual void OnRep_PlayerState() override;
 
+	virtual void OnRep_Controller() override;
+	virtual void PawnClientRestart() override;
+
 	void StopSliding();
 
 protected:
@@ -859,6 +1243,8 @@ protected:
 	TSubclassOf<UGameplayAbility> SlideAbilityClass;
 
 private:
+	void InitAbilitySystemAndComponents();
+
 	void ActivateAbilityByClass(TSubclassOf<UGameplayAbility> AbilityClass);
 	void CancelAbilityByClass(TSubclassOf<UGameplayAbility> AbilityClass);
 
@@ -891,6 +1277,7 @@ PATH: Source/PapugiGame/Characters/EnemyDataAsset.h
 class UGameplayEffect;
 class UGameplayAbility;
 class UBehaviorTree;
+class ABaseEquipment;
 
 UCLASS()
 class PAPUGIGAME_API UEnemyDataAsset : public UPrimaryDataAsset
@@ -912,6 +1299,9 @@ public:
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Death")
 	float CorpseLifeSpan = 6.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Equipment")
+	TSubclassOf<ABaseEquipment> StartingWeapon;
 };
 
 ================================================================================
@@ -2132,6 +2522,92 @@ PATH: Source/PapugiGame/Controllers/Coop_AIController.cpp
 
 
 #include "Controllers/Coop_AIController.h"
+#include "Characters/Coop_AICharacter.h"
+#include "BehaviorTree/BehaviorTree.h"
+#include "BrainComponent.h"
+#include "Perception/AIPerceptionComponent.h"
+#include "Perception/AISenseConfig_Sight.h"
+#include "Perception/AISenseConfig_Damage.h"
+
+ACoop_AIController::ACoop_AIController()
+{
+	AIPerceptionComponent = CreateDefaultSubobject<UAIPerceptionComponent>(TEXT("AIPerceptionComponent"));
+	SetPerceptionComponent(*AIPerceptionComponent);
+
+	SightConfig = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("SightConfig"));
+	if (SightConfig)
+	{
+		SightConfig->SightRadius = 1500.0f;
+		SightConfig->LoseSightRadius = 2000.0f;
+		SightConfig->PeripheralVisionAngleDegrees = 75.0f;
+		SightConfig->SetMaxAge(5.0f);
+		SightConfig->DetectionByAffiliation.bDetectEnemies = true;
+		SightConfig->DetectionByAffiliation.bDetectNeutrals = false;
+		SightConfig->DetectionByAffiliation.bDetectFriendlies = false;
+
+		AIPerceptionComponent->ConfigureSense(*SightConfig);
+		AIPerceptionComponent->SetDominantSense(SightConfig->GetSenseImplementation());
+	}
+
+	DamageConfig = CreateDefaultSubobject<UAISenseConfig_Damage>(TEXT("DamageConfig"));
+	if (DamageConfig)
+	{
+		DamageConfig->SetMaxAge(5.0f);
+		AIPerceptionComponent->ConfigureSense(*DamageConfig);
+	}
+}
+
+void ACoop_AIController::OnPossess(APawn* InPawn)
+{
+	Super::OnPossess(InPawn);
+
+	if (!IsValid(InPawn))
+	{
+		return;
+	}
+
+	if (const IGenericTeamAgentInterface* TeamAgent = Cast<const IGenericTeamAgentInterface>(InPawn))
+	{
+		SetGenericTeamId(TeamAgent->GetGenericTeamId());
+	}
+
+	if (const ACoop_AICharacter* AIChar = Cast<const ACoop_AICharacter>(InPawn))
+	{
+		if (UBehaviorTree* BT = AIChar->GetBehaviorTree())
+		{
+			RunBehaviorTree(BT);
+		}
+	}
+}
+
+void ACoop_AIController::OnUnPossess()
+{
+	if (UBrainComponent* Brain = GetBrainComponent())
+	{
+		Brain->StopLogic(TEXT("UnPossessed"));
+	}
+
+	Super::OnUnPossess();
+}
+
+ETeamAttitude::Type ACoop_AIController::GetTeamAttitudeTowards(const AActor& Other) const
+{
+	const IGenericTeamAgentInterface* OtherTeamAgent = Cast<const IGenericTeamAgentInterface>(&Other);
+	if (!OtherTeamAgent)
+	{
+		return ETeamAttitude::Neutral;
+	}
+
+	const FGenericTeamId MyTeamId = GetGenericTeamId();
+	const FGenericTeamId OtherTeamId = OtherTeamAgent->GetGenericTeamId();
+
+	if (MyTeamId == FGenericTeamId::NoTeam || OtherTeamId == FGenericTeamId::NoTeam)
+	{
+		return ETeamAttitude::Neutral;
+	}
+
+	return (MyTeamId == OtherTeamId) ? ETeamAttitude::Friendly : ETeamAttitude::Hostile;
+}
 
 ================================================================================
 FILE: Coop_AIController.h
@@ -2155,6 +2631,24 @@ class PAPUGIGAME_API ACoop_AIController : public AAIController
 {
 	GENERATED_BODY()
 
+public:
+	ACoop_AIController();
+
+	virtual ETeamAttitude::Type GetTeamAttitudeTowards(const AActor& Other) const override;
+
+protected:
+	virtual void OnPossess(APawn* InPawn) override;
+	virtual void OnUnPossess() override;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UAIPerceptionComponent> AIPerceptionComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UAISenseConfig_Sight> SightConfig;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UAISenseConfig_Damage> DamageConfig;
+
 };
 
 ================================================================================
@@ -2174,7 +2668,40 @@ void ACoop_PlayerController::BeginPlay()
 {
 	Super::BeginPlay();
 
-	if (IsLocalController() && HUDWidgetClass)
+	HandleLocalPawnUpdated(GetPawn());
+}
+
+void ACoop_PlayerController::ReceivedPlayer()
+{
+	Super::ReceivedPlayer();
+
+	HandleLocalPawnUpdated(GetPawn());
+}
+
+void ACoop_PlayerController::SetPawn(APawn* InPawn)
+{
+	Super::SetPawn(InPawn);
+
+	HandleLocalPawnUpdated(InPawn);
+}
+
+void ACoop_PlayerController::AcknowledgePossession(APawn* P)
+{
+	Super::AcknowledgePossession(P);
+
+	HandleLocalPawnUpdated(P);
+}
+
+void ACoop_PlayerController::OnRep_Pawn()
+{
+	Super::OnRep_Pawn();
+
+	HandleLocalPawnUpdated(GetPawn());
+}
+
+void ACoop_PlayerController::EnsureHUDCreated()
+{
+	if (IsLocalController() && !HUDWidgetInstance && HUDWidgetClass)
 	{
 		HUDWidgetInstance = CreateWidget<UUserWidget>(this, HUDWidgetClass);
 		if (HUDWidgetInstance)
@@ -2184,34 +2711,25 @@ void ACoop_PlayerController::BeginPlay()
 	}
 }
 
-void ACoop_PlayerController::ReceivedPlayer()
-{
-	Super::ReceivedPlayer();
-
-	RefreshPossessInputContext(GetPawn());
-}
-
-void ACoop_PlayerController::SetPawn(APawn* InPawn)
-{
-	Super::SetPawn(InPawn);
-
-	RefreshPossessInputContext(InPawn);
-}
-
-void ACoop_PlayerController::AcknowledgePossession(APawn* P)
-{
-	Super::AcknowledgePossession(P);
-
-	RefreshPossessInputContext(P);
-}
-
-void ACoop_PlayerController::RefreshPossessInputContext(APawn* TargetPawn)
+void ACoop_PlayerController::HandleLocalPawnUpdated(APawn* TargetPawn)
 {
 	if (!IsLocalController())
 	{
 		return;
 	}
 
+	EnsureHUDCreated();
+	RefreshPossessInputContext(TargetPawn);
+
+	if (LastNotifiedLocalPawn.Get() != TargetPawn)
+	{
+		LastNotifiedLocalPawn = TargetPawn;
+		OnLocalPawnChanged.Broadcast(TargetPawn);
+	}
+}
+
+void ACoop_PlayerController::RefreshPossessInputContext(APawn* TargetPawn)
+{
 	UEnhancedInputLocalPlayerSubsystem* InputSystem = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer());
 	if (!InputSystem)
 	{
@@ -2257,30 +2775,37 @@ PATH: Source/PapugiGame/Controllers/Coop_PlayerController.h
 class UUserWidget;
 class UInputMappingContext;
 
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnLocalPawnChanged, APawn* /*NewPawn*/);
+
 UCLASS()
 class PAPUGIGAME_API ACoop_PlayerController : public APlayerController
 {
 	GENERATED_BODY()
-	
+
 public:
+	FOnLocalPawnChanged OnLocalPawnChanged;
+
 	virtual void ReceivedPlayer() override;
 	virtual void SetPawn(APawn* InPawn) override;
 	virtual void AcknowledgePossession(APawn* P) override;
+	virtual void OnRep_Pawn() override;
 
 protected:
 	virtual void BeginPlay() override;
 
 	UPROPERTY(EditDefaultsOnly, Category = "Coop|UI")
-	TSubclassOf<class UUserWidget> HUDWidgetClass;
-		
+	TSubclassOf<UUserWidget> HUDWidgetClass;
+
 	UPROPERTY()
 	TObjectPtr<UUserWidget> HUDWidgetInstance;
 
 private:
-	
+	void EnsureHUDCreated();
+	void HandleLocalPawnUpdated(APawn* TargetPawn);
 	void RefreshPossessInputContext(APawn* TargetPawn);
 
 	TWeakObjectPtr<UInputMappingContext> ActivePossessIMC;
+	TWeakObjectPtr<APawn> LastNotifiedLocalPawn;
 };
 
 ================================================================================
@@ -2326,12 +2851,11 @@ PATH: Source/PapugiGame/Core/Coop_GameState.h
 #pragma once
 
 #include "CoreMinimal.h"
-#include "GameFramework/GameStateBase.h"
+#include "GameFramework/GameState.h"
 #include "Coop_GameState.generated.h"
 
-
 UCLASS()
-class PAPUGIGAME_API ACoop_GameState : public AGameStateBase
+class PAPUGIGAME_API ACoop_GameState : public AGameState
 {
 	GENERATED_BODY()
 
@@ -2355,7 +2879,7 @@ protected:
 	bool bFriendlyFireEnabled = true;
 
 	UPROPERTY(Replicated, EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Rules", meta = (ClampMin = "0.0", ClampMax = "2.0"))
-	float FriendlyFireMultiplier = 0.5f;
+	float FriendlyFireMultiplier = 1.0f;
 };
 
 ================================================================================
@@ -2526,10 +3050,7 @@ void UAmmoComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
-	if (GetOwner() && GetOwner()->HasAuthority())
-	{
-		CurrentAmmo = MaxAmmo;
-	}
+	CurrentAmmo = MaxAmmo;
 }
 
 bool UAmmoComponent::TryConsumeAmmo(int32 Amount)
@@ -3232,7 +3753,7 @@ void UGA_MeleeAttack::ProcessHit()
 	);
 
 #if WITH_EDITOR
-	UKismetSystemLibrary::DrawDebugSphere(World, EndTrace, MeleeComp->TraceRadius, 12, FLinearColor::Red, 1.0f, 1.0f);
+	UKismetSystemLibrary::DrawDebugSphere(World, EndTrace, MeleeComp->TraceRadius, 12, FLinearColor::Red, 10.0f, 1.0f);
 #endif
 
 	if (bHit && HasAuthority(&CurrentActivationInfo))
@@ -3321,7 +3842,7 @@ PATH: Source/PapugiGame/GAS/Abilities/Melee/GA_MeleeAttack.h
 	private:
 		ABaseEquipment* GetEquippedItem() const;
 
-		TSet<AActor*> HitTargets;
+		TSet<TWeakObjectPtr<AActor>> HitTargets;
 
 		void ProcessHit();
 
@@ -3351,7 +3872,10 @@ void UGA_CustomMovement::ActivateAbility(const FGameplayAbilitySpecHandle Handle
 {
     Super::ActivateAbility(Handle, ActorInfo, ActivationInfo, TriggerEventData);
 
-    PreExecuteAbility(Handle, ActorInfo, ActivationInfo);
+    if (!PreExecuteAbility(Handle, ActorInfo, ActivationInfo))
+    {
+        return;
+    }
 
     if (ACharacter* Character = Cast<ACharacter>(ActorInfo->AvatarActor.Get()))
     {
@@ -3680,6 +4204,7 @@ void UGA_WeaponFire::ActivateAbility(const FGameplayAbilitySpecHandle Handle, co
     UFirearmComponent* FirearmComp = GetFirearmComponent();
     if (!FirearmComp)
     {
+        EndAbility(Handle, ActorInfo, ActivationInfo, true, true);
         return;
     }
 
@@ -4840,18 +5365,18 @@ void UPawnWidgetBase::NativeConstruct()
 {
 	Super::NativeConstruct();
 
-	if (APlayerController* PC = GetOwningPlayer())
+	if (ACoop_PlayerController* PC = GetOwningPlayer<ACoop_PlayerController>())
 	{
-		PC->GetOnNewPawnNotifier().AddUObject(this, &UPawnWidgetBase::HandlePawnChanged);
+		PC->OnLocalPawnChanged.AddUObject(this, &UPawnWidgetBase::HandlePawnChanged);
 		HandlePawnChanged(PC->GetPawn());
 	}
 }
 
 void UPawnWidgetBase::NativeDestruct()
 {
-	if (APlayerController* PC = GetOwningPlayer())
+	if (ACoop_PlayerController* PC = GetOwningPlayer<ACoop_PlayerController>())
 	{
-		PC->GetOnNewPawnNotifier().RemoveAll(this);
+		PC->OnLocalPawnChanged.RemoveAll(this);
 	}
 
 	HandlePawnChanged(nullptr);

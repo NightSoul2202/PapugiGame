@@ -16,4 +16,22 @@ class PAPUGIGAME_API ACoop_AIController : public AAIController
 {
 	GENERATED_BODY()
 
+public:
+	ACoop_AIController();
+
+	virtual ETeamAttitude::Type GetTeamAttitudeTowards(const AActor& Other) const override;
+
+protected:
+	virtual void OnPossess(APawn* InPawn) override;
+	virtual void OnUnPossess() override;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UAIPerceptionComponent> AIPerceptionComponent;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UAISenseConfig_Sight> SightConfig;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|AI")
+	TObjectPtr<UAISenseConfig_Damage> DamageConfig;
+
 };

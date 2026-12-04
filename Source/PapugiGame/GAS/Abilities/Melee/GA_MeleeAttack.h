@@ -46,7 +46,7 @@
 	private:
 		ABaseEquipment* GetEquippedItem() const;
 
-		TSet<AActor*> HitTargets;
+		TSet<TWeakObjectPtr<AActor>> HitTargets;
 
 		void ProcessHit();
 

@@ -62,12 +62,13 @@ void ACoop_CharacterBase::HandleDeath()
 		return;
 	}
 
+	bIsDead = true;
+
 	if (UAbilitySystemComponent* ASC = GetAbilitySystemComponent())
 	{
 		ASC->CancelAbilities();
 	}
-
-	bIsDead = true;
+	
 	OnRep_IsDead();
 }
 

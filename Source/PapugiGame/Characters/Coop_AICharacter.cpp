@@ -7,6 +7,8 @@
 #include "GAS/Attributes/HealthAttributeSet.h"
 #include "GAS/Attributes/MovementAttributeSet.h"
 #include "AbilitySystemComponent.h"
+#include "Equipment/Core/BaseEquipment.h"
+#include "Components/Equipment/EquipmentComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "AIController.h"
@@ -28,6 +30,8 @@ ACoop_AICharacter::ACoop_AICharacter(const FObjectInitializer& ObjectInitializer
 	HealthAttributeSet = CreateDefaultSubobject<UHealthAttributeSet>(TEXT("HealthAttributeSet"));
 	MovementAttributeSet = CreateDefaultSubobject<UMovementAttributeSet>(TEXT("MovementAttributeSet"));
 
+	EquipmentComponent = CreateDefaultSubobject<UEquipmentComponent>(TEXT("EquipmentComponent"));
+
 	if (UCharacterMovementComponent* MoveComp = GetCharacterMovement())
 	{
 		MoveComp->DefaultLandMovementMode = MOVE_NavWalking;
@@ -37,7 +41,7 @@ ACoop_AICharacter::ACoop_AICharacter(const FObjectInitializer& ObjectInitializer
 
 	if (USkeletalMeshComponent* MeshComp = GetMesh())
 	{
-		MeshComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+		MeshComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickMontagesWhenNotRendered;
 	}
 
 	bUseControllerRotationYaw = false;
@@ -86,6 +90,24 @@ void ACoop_AICharacter::InitializeAIStatsAndAbilities()
 			AbilitySystemComponent->GiveAbility(FGameplayAbilitySpec(AbilityClass, 1, INDEX_NONE, this));
 		}
 	}
+
+	if (EquipmentComponent && EnemyData->StartingWeapon)
+	{
+		const FTransform SpawnTransform = GetActorTransform();
+		ABaseEquipment* SpawnedWeapon = GetWorld()->SpawnActorDeferred<ABaseEquipment>(
+			EnemyData->StartingWeapon,
+			SpawnTransform,
+			this,
+			this,
+			ESpawnActorCollisionHandlingMethod::AlwaysSpawn
+		);
+
+		if (SpawnedWeapon)
+		{
+			SpawnedWeapon->FinishSpawning(SpawnTransform);
+			EquipmentComponent->EquipItem(SpawnedWeapon);
+		}
+	}
 }
 
 void ACoop_AICharacter::ApplyStartupEffect(TSubclassOf<UGameplayEffect> EffectClass)
@@ -117,6 +139,11 @@ void ACoop_AICharacter::OnDeathStarted()
 			{
 				Brain->StopLogic(TEXT("Dead"));
 			}
+		}
+
+		if (EquipmentComponent) 
+		{
+			EquipmentComponent->DropItem();
 		}
 
 		DetachFromControllerPendingDestroy();

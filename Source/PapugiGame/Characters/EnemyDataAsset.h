@@ -9,6 +9,7 @@
 class UGameplayEffect;
 class UGameplayAbility;
 class UBehaviorTree;
+class ABaseEquipment;
 
 UCLASS()
 class PAPUGIGAME_API UEnemyDataAsset : public UPrimaryDataAsset
@@ -30,4 +31,7 @@ public:
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Death")
 	float CorpseLifeSpan = 6.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Enemy|Equipment")
+	TSubclassOf<ABaseEquipment> StartingWeapon;
 };

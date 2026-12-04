@@ -31,5 +31,5 @@ protected:
 	bool bFriendlyFireEnabled = true;
 
 	UPROPERTY(Replicated, EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Rules", meta = (ClampMin = "0.0", ClampMax = "2.0"))
-	float FriendlyFireMultiplier = 0.5f;
+	float FriendlyFireMultiplier = 1.0f;
 };

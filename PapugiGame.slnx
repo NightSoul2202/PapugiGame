@@ -10,14 +10,14 @@
     <Platform Name="Win64-arm64ec" />
   </Configurations>
   <Folder Name="/Engine/">
-    <Project Path="Intermediate/ProjectFiles/UE5.vcxproj" Id="b306adde-1f51-33db-83c7-8ebe144810ef">
+    <Project Path="Intermediate/ProjectFiles/UE5.vcxproj" Id="51fd6ecf-29ba-3302-a519-83074ef792d6">
       <BuildType Project="BuiltWithUnrealBuildTool" />
       <Platform Project="Win64" />
       <Build Project="false" />
     </Project>
   </Folder>
   <Folder Name="/Games/">
-    <Project Path="Intermediate/ProjectFiles/PapugiGame.vcxproj" Id="09398642-ada9-3985-adf0-a7f7d5e587f6">
+    <Project Path="Intermediate/ProjectFiles/PapugiGame.vcxproj" Id="eb2fe020-a9cd-3dc3-a6cf-1d155c0d7a84">
       <BuildType Solution="DebugGame Editor|Win64" Project="DebugGame_Editor" />
       <BuildType Solution="DebugGame Editor|Win64-arm64" Project="Win64_arm64_DebugGame_Editor" />
       <BuildType Solution="DebugGame Editor|Win64-arm64ec" Project="Win64_arm64ec_DebugGame_Editor" />

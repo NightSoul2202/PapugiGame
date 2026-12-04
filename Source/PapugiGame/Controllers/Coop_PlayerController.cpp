@@ -95,7 +95,7 @@ void ACoop_PlayerController::RefreshPossessInputContext(APawn* TargetPawn)
 		InputSystem->RemoveMappingContext(ActivePossessIMC.Get());
 		ActivePossessIMC.Reset();
 	}
-
+	
 	if (DesiredIMC)
 	{
 		InputSystem->AddMappingContext(DesiredIMC, 0);

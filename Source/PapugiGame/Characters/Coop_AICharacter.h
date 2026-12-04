@@ -12,6 +12,7 @@ class UHealthAttributeSet;
 class UMovementAttributeSet;
 class UEnemyDataAsset;
 class UGameplayEffect;
+class UEquipmentComponent;
 
 UCLASS()
 class PAPUGIGAME_API ACoop_AICharacter : public ACoop_CharacterBase, public IAIAgent
@@ -46,4 +47,7 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|AI")
 	TObjectPtr<UEnemyDataAsset> EnemyData;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Coop|Components")
+	TObjectPtr<UEquipmentComponent> EquipmentComponent;
 };

@@ -192,7 +192,7 @@ void UGA_MeleeAttack::ProcessHit()
 	);
 
 #if WITH_EDITOR
-	UKismetSystemLibrary::DrawDebugSphere(World, EndTrace, MeleeComp->TraceRadius, 12, FLinearColor::Red, 1.0f, 1.0f);
+	UKismetSystemLibrary::DrawDebugSphere(World, EndTrace, MeleeComp->TraceRadius, 12, FLinearColor::Red, 10.0f, 1.0f);
 #endif
 
 	if (bHit && HasAuthority(&CurrentActivationInfo))
