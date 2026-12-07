@@ -59,4 +59,8 @@ private:
 	void HandleBurstLogic(UFirearmComponent* FirearmComponent);
 	void ProcessHit(UFirearmComponent* FirearmComponent);
 
+	bool IsAiming() const;
+	float GetCurrentSpreadDegrees(const UFirearmComponent* FirearmComp) const;
+	void ApplyWeaponRecoil() const;
+
 };

@@ -97,6 +97,11 @@ void ACoop_PlayerCharacter::PawnClientRestart()
 	InitAbilitySystemAndComponents();
 }
 
+FVector ACoop_PlayerCharacter::GetPawnViewLocation() const
+{
+	return CameraComponent ? CameraComponent->GetComponentLocation() : Super::GetPawnViewLocation();
+}
+
 void ACoop_PlayerCharacter::OnDeathStarted()
 {
 	Super::OnDeathStarted();
@@ -257,9 +262,20 @@ void ACoop_PlayerCharacter::Input_AbilityInputTagPressed(FGameplayTag InputTag)
 		{
 			if (Spec.Ability && (Spec.DynamicAbilityTags.HasTagExact(InputTag) || Spec.Ability->AbilityTags.HasTagExact(InputTag)))
 			{
-				ASC->AbilitySpecInputPressed(Spec);
+				Spec.InputPressed = true;
 
-				if (!Spec.IsActive())
+				if (Spec.IsActive())
+				{
+					ASC->AbilitySpecInputPressed(Spec);
+
+					TArray<UGameplayAbility*> Instances = Spec.GetAbilityInstances();
+					const FPredictionKey ActivationKey = Instances.Num() > 0
+						? Instances.Last()->GetCurrentActivationInfo().GetActivationPredictionKey()
+						: FPredictionKey();
+
+					ASC->InvokeReplicatedEvent(EAbilityGenericReplicatedEvent::InputPressed, Spec.Handle, ActivationKey);
+				}
+				else
 				{
 					ASC->TryActivateAbility(Spec.Handle);
 				}
@@ -276,7 +292,19 @@ void ACoop_PlayerCharacter::Input_AbilityInputTagReleased(FGameplayTag InputTag)
 		{
 			if (Spec.Ability && (Spec.DynamicAbilityTags.HasTagExact(InputTag) || Spec.Ability->AbilityTags.HasTagExact(InputTag)))
 			{
-				ASC->AbilitySpecInputReleased(Spec);
+				Spec.InputPressed = false;
+
+				if (Spec.IsActive())
+				{
+					ASC->AbilitySpecInputReleased(Spec);
+
+					TArray<UGameplayAbility*> Instances = Spec.GetAbilityInstances();
+					const FPredictionKey ActivationKey = Instances.Num() > 0
+						? Instances.Last()->GetCurrentActivationInfo().GetActivationPredictionKey()
+						: FPredictionKey();
+
+					ASC->InvokeReplicatedEvent(EAbilityGenericReplicatedEvent::InputReleased, Spec.Handle, ActivationKey);
+				}
 			}
 		}
 	}

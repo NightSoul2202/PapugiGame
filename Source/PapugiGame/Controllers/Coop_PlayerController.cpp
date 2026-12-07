@@ -2,10 +2,16 @@
 
 
 #include "Controllers/Coop_PlayerController.h"
+#include "Camera/Coop_PlayerCameraManager.h"
 #include "Interfaces/Possessable.h"
 #include "Blueprint/UserWidget.h"
 #include "EnhancedInputSubsystems.h"
 #include "InputMappingContext.h"
+
+ACoop_PlayerController::ACoop_PlayerController()
+{
+	PlayerCameraManagerClass = ACoop_PlayerCameraManager::StaticClass();
+}
 
 void ACoop_PlayerController::BeginPlay()
 {

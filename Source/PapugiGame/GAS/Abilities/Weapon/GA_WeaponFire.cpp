@@ -10,6 +10,11 @@
 #include "Kismet/KismetSystemLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "AbilitySystemGlobals.h"
+#include "Equipment/Components/WeaponRecoilComponent.h"
+#include "Equipment/Components/WeaponADSComponent.h"
+#include "Camera/Coop_PlayerCameraManager.h"
+#include "Camera/Modifiers/RecoilCameraModifier.h"
+#include "GameFramework/PlayerController.h"
 
 
 UGA_WeaponFire::UGA_WeaponFire()
@@ -135,7 +140,16 @@ bool UGA_WeaponFire::PerformHitTrace(FHitResult& OutHitResult, float InWeaponRan
     FRotator ViewRotation;
     Pawn->GetActorEyesViewPoint(TraceStart, ViewRotation);
 
-    const FVector TraceEnd = TraceStart + (ViewRotation.Vector() * InWeaponRange);
+    FVector AimDir = ViewRotation.Vector();
+    if (const UFirearmComponent* FirearmComp = GetFirearmComponent())
+    {
+        const float SpreadDeg = GetCurrentSpreadDegrees(FirearmComp);
+        if (SpreadDeg > 0.0f)
+        {
+            AimDir = FMath::VRandCone(AimDir, FMath::DegreesToRadians(SpreadDeg));
+        }
+    }
+    const FVector TraceEnd = TraceStart + (AimDir * InWeaponRange);
 
     FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(WeaponFireTrace), true, Pawn);
     TraceParams.bReturnPhysicalMaterial = true;
@@ -207,6 +221,7 @@ void UGA_WeaponFire::OnFireTick()
     LastFireTime = World->GetTimeSeconds();
 
     ProcessHit(FirearmComponent);
+    ApplyWeaponRecoil();
 
     if (FirearmComponent->CurrentFireMode == EFireMode::Burst)
     {
@@ -281,4 +296,64 @@ void UGA_WeaponFire::ProcessHit(UFirearmComponent* FirearmComponent)
             ApplyDamageToTarget(HitResult, FirearmComponent->BaseDamage);
         }
     }
+}
+
+void UGA_WeaponFire::ApplyWeaponRecoil() const
+{
+    if (!CurrentActorInfo || !CurrentActorInfo->IsLocallyControlledPlayer())
+    {
+        return;
+    }
+
+    ABaseEquipment* EquippedItem = GetEquippedItem();
+    UWeaponRecoilComponent* WeaponRecoil = EquippedItem ? EquippedItem->FindComponentByClass<UWeaponRecoilComponent>() : nullptr;
+    if (!WeaponRecoil)
+    {
+        return;
+    }
+
+    const APlayerController* PC = CurrentActorInfo->PlayerController.Get();
+    const ACoop_PlayerCameraManager* CamManager = Cast<ACoop_PlayerCameraManager>(PC->PlayerCameraManager);
+    URecoilCameraModifier* RecoilModifier = CamManager ? CamManager->GetRecoilModifier() : nullptr;
+    if (!RecoilModifier)
+    {
+        return;
+    }
+
+    AActor* ViewTarget = PC->GetViewTarget() ? PC->GetViewTarget() : CurrentActorInfo->AvatarActor.Get();
+    const FWeaponRecoilKick Kick = WeaponRecoil->ConsumeNextRecoilKick(IsAiming());
+    RecoilModifier->AddRecoil(ViewTarget, Kick.Pitch, Kick.Yaw, Kick.KickInterpSpeed, Kick.RecoverySpeed);
+}
+
+bool UGA_WeaponFire::IsAiming() const
+{
+    if (const UAbilitySystemComponent* ASC = CurrentActorInfo ? CurrentActorInfo->AbilitySystemComponent.Get() : nullptr)
+    {
+        static const FGameplayTag AimingTag = FGameplayTag::RequestGameplayTag(FName("State.Weapon.Aiming"), false);
+        return AimingTag.IsValid() && ASC->HasMatchingGameplayTag(AimingTag);
+    }
+
+    return false;
+}
+
+float UGA_WeaponFire::GetCurrentSpreadDegrees(const UFirearmComponent* FirearmComp) const
+{
+    if (!FirearmComp)
+    {
+        return 0.0f;
+    }
+
+    float Spread = FirearmComp->BaseSpreadDegrees;
+    if (IsAiming())
+    {
+        if (const ABaseEquipment* EquippedItem = GetEquippedItem())
+        {
+            if (const UWeaponADSComponent* ADSComp = EquippedItem->FindComponentByClass<UWeaponADSComponent>())
+            {
+                Spread *= ADSComp->ADSSpreadMultiplier;
+            }
+        }
+    }
+
+    return Spread;
 }

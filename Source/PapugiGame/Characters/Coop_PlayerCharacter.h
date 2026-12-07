@@ -38,6 +38,8 @@ public:
 	virtual void OnRep_Controller() override;
 	virtual void PawnClientRestart() override;
 
+	virtual FVector GetPawnViewLocation() const override;
+
 	void StopSliding();
 
 protected:

@@ -17,6 +17,8 @@ class PAPUGIGAME_API ACoop_PlayerController : public APlayerController
 	GENERATED_BODY()
 
 public:
+	ACoop_PlayerController();
+
 	FOnLocalPawnChanged OnLocalPawnChanged;
 
 	virtual void ReceivedPlayer() override;

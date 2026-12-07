@@ -30,6 +30,9 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
 	float WeaponRange = 10000.0f;
 
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm", meta = (ClampMin = "0.0", ClampMax = "45.0"))
+	float BaseSpreadDegrees = 1.5f;
+
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Firearm")
 	int32 RoundsPerMinute = 600;
 

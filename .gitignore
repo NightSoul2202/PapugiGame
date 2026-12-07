@@ -6,6 +6,9 @@ Saved/
 Build/
 CrashReport/
 
+# Дампи та згенеровані текстові файли
+source_dump.txt
+
 # Тимчасові файли плагінів
 Plugins/*/Binaries/
 Plugins/*/Intermediate/
