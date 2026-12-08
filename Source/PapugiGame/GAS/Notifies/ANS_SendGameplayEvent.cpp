@@ -5,11 +5,27 @@
 #include "AbilitySystemGlobals.h"
 #include "AbilitySystemComponent.h"
 
+void UANS_SendGameplayEvent::NotifyBegin(USkeletalMeshComponent* MeshComp, UAnimSequenceBase* Animation, float TotalDuration, const FAnimNotifyEventReference& EventReference)
+{
+	Super::NotifyBegin(MeshComp, Animation, TotalDuration, EventReference);
+	SendGameplayEvent(MeshComp, BeginEventTag);
+}
+
 void UANS_SendGameplayEvent::NotifyTick(USkeletalMeshComponent* MeshComp, UAnimSequenceBase* Animation, float FrameDeltaTime, const FAnimNotifyEventReference& EventReference)
 {
 	Super::NotifyTick(MeshComp, Animation, FrameDeltaTime, EventReference);
+	SendGameplayEvent(MeshComp, EventTag);
+}
 
-	if (!MeshComp || !MeshComp->GetOwner())
+void UANS_SendGameplayEvent::NotifyEnd(USkeletalMeshComponent* MeshComp, UAnimSequenceBase* Animation, const FAnimNotifyEventReference& EventReference)
+{
+	Super::NotifyEnd(MeshComp, Animation, EventReference);
+	SendGameplayEvent(MeshComp, EndEventTag);
+}
+
+void UANS_SendGameplayEvent::SendGameplayEvent(USkeletalMeshComponent* MeshComp, const FGameplayTag& Tag) const
+{
+	if (!Tag.IsValid() || !MeshComp || !MeshComp->GetOwner())
 	{
 		return;
 	}
@@ -17,10 +33,10 @@ void UANS_SendGameplayEvent::NotifyTick(USkeletalMeshComponent* MeshComp, UAnimS
 	if (UAbilitySystemComponent* ASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(MeshComp->GetOwner()))
 	{
 		FGameplayEventData EventData;
-		EventData.EventTag = EventTag;
+		EventData.EventTag = Tag;
 		EventData.Instigator = MeshComp->GetOwner();
 		EventData.Target = MeshComp->GetOwner();
 
-		ASC->HandleGameplayEvent(EventTag, &EventData);
+		ASC->HandleGameplayEvent(Tag, &EventData);
 	}
 }

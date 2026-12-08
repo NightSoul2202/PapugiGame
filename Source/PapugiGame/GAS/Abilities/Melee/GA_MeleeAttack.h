@@ -1,55 +1,86 @@
-	// Fill out your copyright notice in the Description page of Project Settings.
+#pragma once
 
-	#pragma once
+#include "CoreMinimal.h"
+#include "Abilities/GameplayAbility.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "GA_MeleeAttack.generated.h"
 
-	#include "CoreMinimal.h"
-	#include "Abilities/GameplayAbility.h"
-	#include "GameplayEffect.h"
-	#include "GA_MeleeAttack.generated.h"
+class ABaseEquipment;
+class UMeleeComponent;
+class UGameplayEffect;
 
-	class ABaseEquipment;
-	class UMeleeComponent;
+UCLASS()
+class PAPUGIGAME_API UGA_MeleeAttack : public UGameplayAbility
+{
+	GENERATED_BODY()
 
-	UCLASS()
-	class PAPUGIGAME_API UGA_MeleeAttack : public UGameplayAbility
-	{
-		GENERATED_BODY()
+public:
+	UGA_MeleeAttack();
 
-	public:
-		UGA_MeleeAttack();
+protected:
+	virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const override;
+	virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
+	virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
 
-	protected:
-		virtual bool CanActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags, FGameplayTagContainer* OptionalRelevantTags) const override;
-		virtual void ActivateAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, const FGameplayEventData* TriggerEventData) override;
-		virtual void EndAbility(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo, bool bReplicateEndAbility, bool bWasCancelled) override;
-	
-		virtual void InputPressed(const FGameplayAbilitySpecHandle Handle, const FGameplayAbilityActorInfo* ActorInfo, const FGameplayAbilityActivationInfo ActivationInfo) override;
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee")
+	TSubclassOf<UGameplayEffect> MeleeEffectClass;
 
-		UFUNCTION()
-		void OnComboWindowReceived(FGameplayEventData EventData);
+	UFUNCTION(BlueprintCallable, Category = "Coop|Melee")
+	UMeleeComponent* GetMeleeComponent() const;
 
-		UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee")
-		TSubclassOf<UGameplayEffect> MeleeEffectClass;
+	UFUNCTION()
+	void OnMontageCompleted();
 
-		UFUNCTION(BlueprintCallable, Category = "Coop|Melee")
-		UMeleeComponent* GetMeleeComponent() const;
+	UFUNCTION()
+	void OnMontageCancelled();
 
-		UFUNCTION()
-		void OnMontageCompleted();
+	UFUNCTION()
+	void OnHitWindowBegin(FGameplayEventData EventData);
 
-		UFUNCTION()
-		void OnMontageCancelled();
+	UFUNCTION()
+	void OnHitEventReceived(FGameplayEventData EventData);
 
-		UFUNCTION()
-		void OnHitEventReceived(FGameplayEventData EventData);
+	UFUNCTION()
+	void OnHitWindowEnd(FGameplayEventData EventData);
 
-	private:
-		ABaseEquipment* GetEquippedItem() const;
+	UFUNCTION()
+	void OnComboWindowReceived(FGameplayEventData EventData);
 
-		TSet<AActor*> HitTargets;
+	UFUNCTION()
+	void OnComboWindowBegin(FGameplayEventData EventData);
 
-		void ProcessHit();
+	UFUNCTION()
+	void OnComboWindowEnd(FGameplayEventData EventData);
 
-		int32 ComboIndex = 1;
-		bool bComboSaved = false;
-	};
+	UFUNCTION()
+	void OnComboInputPressed(float TimeWaited);
+
+private:
+	ABaseEquipment* GetEquippedItem() const;
+	void StartWaitInputPressTask();
+	void ProcessSocketTrace(APawn* Pawn, const UMeleeComponent* MeleeComp);
+	void ExecuteSweepSegment(UWorld* World, APawn* Pawn, const UMeleeComponent* MeleeComp, const FVector& SegmentStart, const FVector& SegmentEnd);
+	void ApplyDamageToHitTargets(APawn* Pawn, const UMeleeComponent* MeleeComp, const TArray<FHitResult>& HitResults);
+
+	void EnableServerBoneRefresh(const FGameplayAbilityActorInfo* ActorInfo);
+	void RestoreServerBoneRefresh(const FGameplayAbilityActorInfo* ActorInfo);
+
+	TSet<TWeakObjectPtr<AActor>> HitTargets;
+
+	FVector PrevTraceStart = FVector::ZeroVector;
+	FVector PrevTraceEnd = FVector::ZeroVector;
+	bool bHasPreviousTracePoints = false;
+
+	int32 ComboIndex = 1;
+	bool bComboSaved = false;
+	bool bComboQueuedForCurrentSwing = false;
+
+	bool bModifiedAnimTickOption = false;
+	EVisibilityBasedAnimTickOption SavedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPose;
+
+	FName GetCurrentMontageSection() const;
+	void TryAdvanceCombo();
+
+	FName LastComboProcessedSection = NAME_None;
+	FName ActiveComboWindowSection = NAME_None;
+};

@@ -16,6 +16,8 @@ class PAPUGIGAME_API UMeleeComponent : public UActorComponent
 public:	
 	UMeleeComponent();
 
+	bool GetTraceSocketLocations(FVector& OutStart, FVector& OutEnd) const;
+
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
 	float BaseDamage = 25.0f;
 
@@ -25,9 +27,23 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
 	float TraceRadius = 30.0f;
 
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats", meta = (ClampMin = "2", ClampMax = "8"))
+	int32 TraceSubsteps = 3;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Trace")
+	FName TraceStartSocket = FName("MeleeTraceStart");
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Trace")
+	FName TraceEndSocket = FName("MeleeTraceEnd");
+
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Stats")
 	UAnimMontage* MeleeAttackMontage;
 
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Coop|Melee Debug")
+	bool bDrawDebugTrace = true;
+
+private:
+	USkeletalMeshComponent* ResolveTraceMesh() const;
 
 		
 };
